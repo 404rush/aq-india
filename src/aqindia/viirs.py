@@ -45,11 +45,15 @@ def search_and_download(
     date_to: str,
     out_dir: Path,
     version: str | None = VIIRS_DB_VERSION,
+    nrt: bool = False,
 ) -> list[Path]:
+    """Download the daytime swaths over the box. With nrt=True the near
+    real time copy (LANCE) is used, which arrives within hours but is only
+    kept for recent days; the standard product replaces it later."""
     import earthaccess  # imported here so the rest of the module works without it
 
     earthaccess.login()
-    short_name = VIIRS_DB_PRODUCTS[satellite]
+    short_name = VIIRS_DB_PRODUCTS[satellite] + ("_NRT" if nrt else "")
     kwargs = dict(short_name=short_name, bounding_box=bbox, temporal=(date_from, date_to))
     results = earthaccess.search_data(version=version, **kwargs) if version else []
     if not results:
@@ -60,6 +64,8 @@ def search_and_download(
     # the night files still cost a download.
     results = [g for g in results if _is_day_granule(g)]
     log.info("%s: %d granules", short_name, len(results))
+    if not results:
+        return []
     out_dir.mkdir(parents=True, exist_ok=True)
     files = earthaccess.download(results, local_path=str(out_dir))
     return [Path(f) for f in files]

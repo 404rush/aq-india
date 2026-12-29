@@ -10,10 +10,11 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+from pathlib import Path
 
 import pandas as pd
 
-from . import checks, config, cpcb_live, firms, join, merra2, openaq, viirs, weather
+from . import checks, config, cpcb_live, daily, firms, join, merra2, openaq, publish, viirs, weather
 from .grid import Grid
 
 log = logging.getLogger("aqindia")
@@ -118,15 +119,42 @@ def run_week1(args) -> int:
     return 0
 
 
+def run_daily(args) -> int:
+    archive = Path(args.cpcb_archive) if args.cpcb_archive else None
+    if archive is not None and not archive.exists():
+        log.warning("CPCB archive %s not found; the published AQI check is skipped", archive)
+        archive = None
+    store = daily.run(args.region, config.STORE_DIR, config.DATA_DIR / "raw", skip=set(args.skip or []),
+                      cpcb_archive=archive)
+    if not args.no_publish:
+        dates = publish.publish(store, args.region, config.SITE_DIR, Path(args.bulletins) / args.region)
+        print(f"published {len(dates)} day(s), newest {dates[0] if dates else 'none'}")
+    failures = store.state.get("failures", {})
+    if failures:
+        print("sources that failed this run: " + ", ".join(sorted(failures)))
+    # Fail the run only if nothing at all could be updated.
+    return 1 if failures and len(failures) >= len(SOURCES) - len(args.skip or []) else 0
+
+
+def run_publish(args) -> int:
+    grid = Grid(*config.REGIONS[args.region], step=config.GRID_STEP_DEG)
+    store = daily.Store(config.STORE_DIR, args.region, grid)
+    dates = publish.publish(store, args.region, config.SITE_DIR, Path(args.bulletins) / args.region)
+    print(f"published {len(dates)} day(s)")
+    return 0
+
+
 def run_snapshot(args) -> int:
     key = config.require_env("DATA_GOV_IN_API_KEY")
-    added = cpcb_live.snapshot(key, config.DATA_DIR / "raw" / "cpcb_live")
+    archive = Path(args.archive) if args.archive else config.DATA_DIR / "raw" / "cpcb_live"
+    added = cpcb_live.snapshot(key, archive, pollutants=args.pollutants, one_file=args.one_file)
     print(f"{added} new rows")
     return 0
 
 
 def run_revisions(args) -> int:
-    df = cpcb_live.load_archive(config.DATA_DIR / "raw" / "cpcb_live", pollutant=args.pollutant)
+    archive = Path(args.archive) if args.archive else config.DATA_DIR / "raw" / "cpcb_live"
+    df = cpcb_live.load_archive(archive, pollutant=args.pollutant)
     rev = cpcb_live.revisions(df)
     print("No published value has changed between snapshots." if rev.empty else rev.to_string(index=False))
     return 0
@@ -152,11 +180,28 @@ def main(argv: list[str] | None = None) -> int:
                    help="also use OpenAQ low-cost sensors (not reference monitors)")
     w.set_defaults(func=run_week1)
 
+    d = sub.add_parser("daily", help="update the store for recent days and build the website data")
+    d.add_argument("--region", default="delhi_ncr", choices=sorted(config.REGIONS))
+    d.add_argument("--skip", nargs="*", choices=SOURCES, help="sources to leave out")
+    d.add_argument("--cpcb-archive", help="folder with the hourly CPCB feed archive")
+    d.add_argument("--bulletins", default="bulletins", help="folder where bulletins are kept")
+    d.add_argument("--no-publish", action="store_true")
+    d.set_defaults(func=run_daily)
+
+    pb = sub.add_parser("publish", help="rebuild the website data from the store")
+    pb.add_argument("--region", default="delhi_ncr", choices=sorted(config.REGIONS))
+    pb.add_argument("--bulletins", default="bulletins")
+    pb.set_defaults(func=run_publish)
+
     s = sub.add_parser("cpcb-snapshot", help="save the current data.gov.in feed")
+    s.add_argument("--archive", help="folder for the archive (default data/raw/cpcb_live)")
+    s.add_argument("--pollutants", nargs="*", help="keep only these, e.g. PM2.5")
+    s.add_argument("--one-file", action="store_true", help="write each snapshot to its own file")
     s.set_defaults(func=run_snapshot)
 
     r = sub.add_parser("cpcb-revisions", help="list published values that changed or appeared late")
     r.add_argument("--pollutant", default="PM2.5")
+    r.add_argument("--archive", help="folder of the archive (default data/raw/cpcb_live)")
     r.set_defaults(func=run_revisions)
 
     args = p.parse_args(argv)

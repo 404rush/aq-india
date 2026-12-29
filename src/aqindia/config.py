@@ -6,6 +6,9 @@ import os
 from pathlib import Path
 
 DATA_DIR = Path(os.environ.get("AQ_DATA_DIR", "data"))
+# Small processed tables kept in the repo by the daily job, and the website.
+STORE_DIR = Path(os.environ.get("AQ_STORE_DIR", "store"))
+SITE_DIR = Path(os.environ.get("AQ_SITE_DIR", "site"))
 
 # India Standard Time is UTC+05:30 all year (no daylight saving).
 IST_OFFSET = "5h30min"
@@ -85,6 +88,16 @@ MIN_NETWORK_STATIONS = 3
 DROP_RATIO_FLAG = 0.5  # station below half of its neighbours' median
 DROP_NEIGHBOUR_MIN = 100.0  # only check drops on clearly polluted days
 DIP_HOURS_FLAG = 3  # hours below half the neighbours in one day
+
+# Daily job: how far back each source is (re)checked. Ground data and fires
+# are fetched again for the whole window every day; satellite aerosol, weather
+# and boundary layer height are filled in once they are published.
+DAILY_GROUND_DAYS = 14
+DAILY_AOD_DAYS = 10
+DAILY_WEATHER_DAYS = 40
+DAILY_PBLH_DAYS = 75
+STORE_KEEP_DAYS = 400
+SITE_KEEP_DAYS = 120
 
 DATA_GOV_IN_RESOURCE = "3b01bcb8-0b14-4abf-b6f2-c1bfd384ba69"
 

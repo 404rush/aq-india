@@ -108,11 +108,25 @@ def append_to_archive(df: pd.DataFrame, archive_dir: Path) -> int:
     return added
 
 
+def write_snapshot(df: pd.DataFrame, archive_dir: Path, fetched_at: datetime | None = None) -> Path:
+    """Save one snapshot as its own small file. Nothing is ever rewritten,
+    which keeps a git-based archive from growing with every hour."""
+    t = pd.Timestamp(fetched_at or datetime.now(timezone.utc))
+    folder = archive_dir / t.strftime("%Y-%m")  # one folder per month keeps listings short
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"cpcb_live_snap_{t:%Y-%m-%dT%H%M}.parquet"
+    df.to_parquet(path, index=False)
+    return path
+
+
 def load_archive(archive_dir: Path, pollutant: str | None = "PM2.5") -> pd.DataFrame:
-    files = sorted(Path(archive_dir).glob("cpcb_live_*.parquet"))
+    files = sorted(Path(archive_dir).rglob("cpcb_live_*.parquet"))
     if not files:
         return pd.DataFrame(columns=FRAME_COLS)
     df = pd.concat([pd.read_parquet(f) for f in files], ignore_index=True)
+    # Snapshot files repeat a station-hour until the feed moves on; keep the
+    # first time each published value was seen.
+    df = df.sort_values("fetched_at_utc").drop_duplicates(KEY_COLS + ["index_avg"], keep="first")
     return df if pollutant is None else df[df["pollutant_id"] == pollutant]
 
 
@@ -204,8 +218,18 @@ def audit(feed: pd.DataFrame, openaq_hours: pd.DataFrame, openaq_sensors: pd.Dat
     return out
 
 
-def snapshot(api_key: str, archive_dir: Path) -> int:
+def snapshot(api_key: str, archive_dir: Path, pollutants: list[str] | None = None,
+             one_file: bool = False) -> int:
+    """Save the current feed. `pollutants` keeps only those (PM2.5 is what the
+    audit uses). `one_file` writes each snapshot to its own file instead of
+    merging into monthly files."""
     df = records_to_frame(fetch_records(api_key))
-    added = append_to_archive(df, archive_dir)
-    log.info("data.gov.in: %d records, %d new rows", len(df), added)
+    if pollutants:
+        df = df[df["pollutant_id"].isin(pollutants)]
+    if one_file:
+        write_snapshot(df, archive_dir)
+        added = len(df)
+    else:
+        added = append_to_archive(df, archive_dir)
+    log.info("data.gov.in: %d records kept, %d new rows", len(df), added)
     return added

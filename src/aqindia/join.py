@@ -47,33 +47,38 @@ def combine_aod(aod_parts: list[pd.DataFrame]) -> pd.DataFrame:
     return out
 
 
-def drop_duplicate_sites(sd: pd.DataFrame) -> pd.DataFrame:
-    """Two sensors at one site (within 300 m) are one site: per day, keep the
-    one with more valid hours, so the site is not counted twice. Adds a
-    site_id that stays the same whichever sensor wins on a given day, so
-    whole sites can be held out when testing."""
+def assign_sites(sd: pd.DataFrame) -> pd.DataFrame:
+    """Add a site_id: sensors within 300 m of each other are one site. The id
+    stays the same whichever sensor reports on a given day, so whole sites
+    can be held out when testing. A station without coordinates is its own
+    site."""
+    out = sd.copy()
     if sd.empty:
-        return sd.assign(site_id=pd.Series(dtype="object"))
+        return out.assign(site_id=pd.Series(dtype="object"))
     sites = sd.drop_duplicates("station_id")[["station_id", "lat", "lon"]].dropna().reset_index(drop=True)
     lat, lon = sites["lat"].to_numpy(float), sites["lon"].to_numpy(float)
     d = haversine_km(lat[:, None], lon[:, None], lat[None, :], lon[None, :])
-    # Label connected groups of nearby sensors.
-    group = np.arange(len(sites))
+    group = np.arange(len(sites))  # connected groups of nearby sensors
     for i in range(len(sites)):
         for j in np.where(d[i] <= SAME_SITE_KM)[0]:
             gi, gj = group[i], group[j]
             if gi != gj:
                 group[group == gj] = gi
-    site_of = dict(zip(sites["station_id"], group))
     first_id = {g: min(sites["station_id"][group == g]) for g in set(group)}
-    out = sd.copy()
-    out["_site"] = out["station_id"].map(site_of)
-    # A station without coordinates is its own site.
-    out["site_id"] = "site:" + out["_site"].map(first_id).fillna(out["station_id"]).astype(str)
-    out["_site"] = out["_site"].astype("object").where(out["_site"].notna(), out["station_id"])
-    out = out.sort_values(["_site", "date", "usable", "n_hours", "station_id"],
+    site_of = {sid: first_id[g] for sid, g in zip(sites["station_id"], group)}
+    out["site_id"] = "site:" + out["station_id"].map(site_of).fillna(out["station_id"]).astype(str)
+    return out
+
+
+def drop_duplicate_sites(sd: pd.DataFrame) -> pd.DataFrame:
+    """Two sensors at one site are one site: per day, keep the usable one
+    with more valid hours, so the site is not counted twice."""
+    out = assign_sites(sd)
+    if out.empty:
+        return out
+    out = out.sort_values(["site_id", "date", "usable", "n_hours", "station_id"],
                           ascending=[True, True, False, False, True])
-    return out.drop_duplicates(["_site", "date"]).drop(columns="_site")
+    return out.drop_duplicates(["site_id", "date"])
 
 
 def station_cells(sd: pd.DataFrame, grid: Grid) -> pd.DataFrame:

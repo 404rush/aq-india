@@ -1,5 +1,12 @@
 .env
 data/
+store/
+bulletins/
+site/data/
+cpcb-archive/
+archive/
+prev-data/
+out-data/
 __pycache__/
 *.egg-info/
 .pytest_cache/

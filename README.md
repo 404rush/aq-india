@@ -2,7 +2,7 @@
 
 Daily PM2.5 estimates on a 10 km grid for India, including the many places that have no air quality monitor. The gaps between monitors are filled with NASA satellite aerosol data, weather and fire detections. Official monitor readings are checked before the model learns from them.
 
-This is the Week 1 stage. It fetches every source for one region and period, then joins them onto one cell-by-day table. The model comes next.
+This is the Week 1 stage. It fetches every source for one region and period, then joins them onto one cell-by-day table, and a daily job publishes the results as a public website on GitHub Pages. The model comes next.
 
 ## Sources
 
@@ -46,6 +46,9 @@ python -m aqindia cpcb-snapshot
 
 # published values that changed, or appeared late, after first publication
 python -m aqindia cpcb-revisions
+
+# the daily job behind the website (see "The live site")
+python -m aqindia daily --region delhi_ncr
 ```
 
 A cron line for the hourly snapshot, at 20 minutes past each hour so that the feed has updated:
@@ -66,6 +69,56 @@ Raw responses are cached under `data/raw/`. The cache key includes the region an
 Sensor lists, satellite searches and the FIRMS availability check run on every call.
 
 VIIRS downloads include only daytime swaths that cross the region. This is usually two or three files per satellite per day. MERRA-2 daily files are global, so they are downloaded one at a time, cut to the region and deleted before the next one.
+
+## The live site
+
+A scheduled GitHub Actions job runs the pipeline once a day and publishes a static site on GitHub Pages. Visitors need no keys and no setup: the keys are used only inside the job, and the site reads the files the job wrote.
+
+The site has four parts:
+
+- **Map:** the 10 km grid for a chosen day and layer (satellite haze, fires, temperature, humidity, wind, boundary layer height, rain), with each monitor shown by its daily PM2.5 band in the National AQI colours. Flagged monitors are drawn as dashed rings and are not used. Hovering (or tapping, on a phone) shows a cell's value. The PM2.5 estimates for every cell come with the model.
+- **Station check:** every monitor over the last 14 days, with its flags, plus the published AQI check.
+- **Bulletin:** a short daily summary for the previous India day, also kept as Markdown in `bulletins/`.
+- **About:** sources and limits.
+
+### How the daily job works
+
+Each source arrives on its own schedule, so the job keeps a small store of processed tables (`store/<region>/`, one parquet file per month) and fills each day in as data turns up:
+
+| Source | What the job does each day |
+|---|---|
+| Ground stations | Fetches the last 14 days again and reruns the checks, because late readings arrive and the checks compare days |
+| Fires | Fetches the last 14 days again |
+| Satellite aerosol | For each of the last 10 days, asks each satellite that has no standard product yet; uses the near real time copy until the standard one arrives |
+| Weather | Fills in days once ERA5 publishes them (about 5 days late), up to 40 days back |
+| Boundary layer height | Fills in days once MERRA-2 publishes them (a few weeks late), up to 75 days back |
+
+If a source fails, including a missing or refused key, the other sources still update. The failure is named in that day's bulletin and on the map page, and the workflow run is marked as failed so that GitHub sends a notice. A source that has not delivered yet is shown as pending, not as zero.
+
+Where things are kept:
+
+- **The code branch** holds only code. The daily job does not commit to it.
+- **The `data` branch** holds `store/` and `bulletins/`. Each run replaces it with one new commit, so it never builds up history; the version before is kept as `data-prev`. The run only replaces the branch after it has restored it (or confirmed that it does not exist yet), so a failed network call cannot wipe it.
+- **The `cpcb-archive` branch** holds the hourly CPCB feed: one small PM2.5-only file per snapshot, in a folder per month. The hourly job adds one file without downloading the older ones, and the daily job downloads only the current and previous month. Scheduled GitHub runs can start late or be skipped when GitHub is busy, and a missed hour cannot be recovered. This archive grows by roughly 200 MB a year.
+
+### Turning it on
+
+1. Push the repo to GitHub. A public repo is best: Actions minutes are free for public repos, and the hourly feed job uses about 24 short runs a day.
+2. In **Settings > Secrets and variables > Actions**, add these repository secrets: `OPENAQ_API_KEY`, `FIRMS_MAP_KEY`, `EARTHDATA_USERNAME`, `EARTHDATA_PASSWORD` and `DATA_GOV_IN_API_KEY`.
+3. In **Settings > Pages**, set **Source** to **GitHub Actions**.
+4. In the **Actions** tab, run **Daily update** once by hand (**Run workflow**). Its deploy step prints the site address. After that it runs every morning at about 08:47 India time.
+5. Optionally run **Save CPCB feed** once by hand to create the `cpcb-archive` branch; it then runs every hour.
+
+In a public repo, GitHub turns off scheduled workflows after 60 days without repository activity and sends an email; one click in the Actions tab turns them back on. The daily job does not commit to the code branch, so a repo left untouched for two months will need that click.
+
+The region is set by `REGION` in `.github/workflows/daily.yml` (default `delhi_ncr`). On a new repo the site starts with recent days only and fills in going back as the job runs; for older months, run `week1` locally.
+
+To preview the site locally after a run:
+
+```bash
+python -m aqindia daily --region delhi_ncr      # or: python -m aqindia publish
+python -m http.server -d site 8000              # then open http://localhost:8000
+```
 
 ## Output
 
@@ -125,6 +178,10 @@ pytest
 ```
 
 The tests run offline. Each fake response follows the shape of the real one: OpenAQ v3 JSON, data.gov.in records (all values as strings, `NA` for missing), FIRMS CSV, Open-Meteo multi-location JSON, and netCDF files laid out like Deep Blue and MERRA-2 files. One test runs the full `week1` command with only the network replaced.
+
+## Site credits
+
+The map uses Leaflet (BSD 2-Clause, bundled in `site/vendor/leaflet`) and OpenStreetMap tiles.
 
 ## Data credits
 

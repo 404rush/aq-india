@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="author" content="rush">
+<meta name="description" content="Daily ground PM2.5 readings for Indian regions, each one checked, shown with NASA satellite haze, fire detections and weather. Estimates between monitors come next.">
+<title>aqindia: daily air quality readings, checked</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%23257de0'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="vendor/leaflet/leaflet.css">
+<link rel="stylesheet" href="style.css">
+<!-- ﹏𓊝﹏ -->
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <h1>aqindia</h1>
+    <p class="tag">Daily ground PM2.5 readings for <span id="region-name">India</span>, checked, with satellite haze, fires and weather</p>
+  </div>
+  <div class="controls">
+    <label class="field" id="region-field" hidden>Region
+      <select id="region"></select>
+    </label>
+    <div class="field date-field">
+      <span>Day</span>
+      <div class="date-row">
+        <button type="button" id="prev" aria-label="Previous day">‹</button>
+        <select id="date" aria-label="Day"></select>
+        <button type="button" id="next" aria-label="Next day">›</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<nav class="tabs" role="tablist">
+  <button role="tab" aria-selected="true" data-tab="map">Map</button>
+  <button role="tab" aria-selected="false" data-tab="check">Station check</button>
+  <button role="tab" aria-selected="false" data-tab="bulletin">Bulletin</button>
+  <button role="tab" aria-selected="false" data-tab="about">About</button>
+</nav>
+
+<main>
+  <section id="tab-map" class="tab" role="tabpanel">
+    <aside class="panel">
+      <h2>Layer</h2>
+      <div id="layers" class="layer-list"></div>
+      <div id="legend" class="legend"></div>
+      <h2>Stations</h2>
+      <div id="station-legend" class="legend"></div>
+      <label class="check"><input type="checkbox" id="show-flagged" checked> Show flagged stations</label>
+      <h2>This day</h2>
+      <ul id="status" class="status"></ul>
+      <p id="failures" class="failures" role="status" hidden></p>
+    </aside>
+    <div id="map" aria-label="Map"></div>
+    <div id="hover" class="hover" hidden></div>
+  </section>
+
+  <section id="tab-check" class="tab" role="tabpanel" hidden>
+    <div class="prose">
+      <h2>Station check</h2>
+      <p>Every PM2.5 monitor in the area, over the last <span id="check-days">14</span> days. A flag is a reason to look closer, not proof that a station is wrong. Flagged days are kept out of any estimate.</p>
+      <div id="flag-key" class="flag-key"></div>
+    </div>
+    <div class="table-wrap"><table id="check-table"></table></div>
+    <div class="prose" id="audit"></div>
+  </section>
+
+  <section id="tab-bulletin" class="tab" role="tabpanel" hidden>
+    <div class="bulletin-row">
+      <label class="field">Bulletin <select id="bulletin-date"></select></label>
+      <a id="bulletin-raw" href="#" download>Download as text</a>
+    </div>
+    <article id="bulletin" class="prose"></article>
+  </section>
+
+  <section id="tab-about" class="tab prose" role="tabpanel" hidden>
+    <h2>What this is</h2>
+    <p>Most of India lives far from an air quality monitor. This site gathers, for each day, the ground readings that exist, satellite measurements of haze (aerosol optical depth), fire detections and weather on a grid of about 10 km cells. The next stage trains a model on these to estimate PM2.5 in every cell, including the ones with no monitor.</p>
+    <h2>Where the data comes from</h2>
+    <ul>
+      <li>Ground PM2.5: CPCB and state board monitors, through OpenAQ.</li>
+      <li>Haze: NASA VIIRS Deep Blue aerosol (NOAA-20, NOAA-21, S-NPP).</li>
+      <li>Fires: NASA FIRMS, VIIRS.</li>
+      <li>Weather: ERA5 through Open-Meteo. Boundary layer height: NASA MERRA-2.</li>
+      <li>Published AQI: the CPCB live feed on data.gov.in, saved every hour.</li>
+    </ul>
+    <h2>Why readings are checked</h2>
+    <p>Missing hours at the worst times, readings above the instrument limit being dropped, and water sprayed near monitors have all been reported. Each station-day is checked against its own hours and against stations nearby; the Station check tab lists every rule. The published AQI is also compared with the index recomputed from the hourly readings behind it. Both come from the same monitors, so that is a consistency check, not an independent measurement.</p>
+    <h2>Limits</h2>
+    <ul>
+      <li>Satellites see haze through the whole air column, not only at ground level, and see nothing under cloud.</li>
+      <li>Weather arrives about 5 days late and boundary layer height a few weeks late, so recent days fill in over time.</li>
+      <li>A flag can also fire for a real clean pocket next to a dirty area.</li>
+      <li>Times are India Standard Time; a day runs from midnight to midnight.</li>
+    </ul>
+    <p class="muted" id="generated"></p>
+  </section>
+</main>
+
+<script src="vendor/leaflet/leaflet.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

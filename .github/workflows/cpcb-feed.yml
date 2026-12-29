@@ -1,0 +1,47 @@
+# Saves the CPCB live feed (PM2.5 only) every hour to the cpcb-archive branch,
+# one small file per snapshot in a folder per month. The feed only shows the
+# latest hour, so this is the only way to keep its history. Old files are never
+# downloaded: the job adds one file on top of the branch.
+# ﹏𓊝﹏
+name: Save CPCB feed
+
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cpcb-feed
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - run: pip install -e .
+
+      - name: Open the archive branch
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          .github/scripts/archive-open.sh write archive
+
+      - name: Save one snapshot
+        env:
+          DATA_GOV_IN_API_KEY: ${{ secrets.DATA_GOV_IN_API_KEY }}
+        run: python -m aqindia cpcb-snapshot --archive archive/cpcb_live --pollutants PM2.5 --one-file
+
+      - name: Commit and push it
+        run: .github/scripts/archive-push.sh archive

@@ -250,6 +250,56 @@ def test_cpcb_paging_stops_at_total():
     assert len(cpcb_live.fetch_records("k", http=fake_http(handler))) == 1500
 
 
+def test_cpcb_fetch_filters_on_the_server_and_pages():
+    seen = []
+
+    def handler(url, params):
+        seen.append(dict(params))
+        off = params["offset"]
+        recs = [cpcb_record(f"S{i}", 5, 100) for i in range(off, min(off + params["limit"], 560))]
+        return FakeResp(200, {"total": 560, "records": recs})
+
+    recs = cpcb_live.fetch_records("k", http=fake_http(handler), pollutant="PM2.5")
+    assert len(recs) == 560
+    assert all(p["filters[pollutant_id]"] == "PM2.5" and p["limit"] == 250 for p in seen)
+    assert [p["offset"] for p in seen] == [0, 250, 500]
+
+
+def test_cpcb_timeouts_keep_pages_already_fetched():
+    def handler(url, params):
+        if params["offset"] > 0:
+            raise requests.ReadTimeout("slow")
+        return FakeResp(200, {"total": 560, "records": [cpcb_record("S0", 5, 100)] * 250})
+
+    http = fake_http(handler)
+    http.max_retries = 0
+    assert len(cpcb_live.fetch_records("k", http=http, pollutant="PM2.5")) == 250
+
+
+def test_cpcb_no_answer_is_a_warning_not_a_failed_run(tmp_path, monkeypatch, capsys):
+    from aqindia import cli, config
+
+    def slow(self, url, params=None):
+        raise requests.ReadTimeout("read timed out")
+
+    monkeypatch.setattr(Http, "get", slow)
+    monkeypatch.setenv("DATA_GOV_IN_API_KEY", "k")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    assert cli.main(["cpcb-snapshot", "--pollutants", "PM2.5", "--one-file"]) == 0
+    assert capsys.readouterr().out.startswith("::warning title=CPCB feed not saved this hour::")
+
+
+def test_cpcb_refused_key_fails_the_run(tmp_path, monkeypatch):
+    from aqindia import cli, config
+
+    monkeypatch.setattr(Http, "get", lambda self, url, params=None: FakeResp(403, {"message": "Invalid key"}))
+    monkeypatch.setenv("DATA_GOV_IN_API_KEY", "bad")
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    with pytest.raises(SystemExit):
+        cli.main(["cpcb-snapshot", "--pollutants", "PM2.5", "--one-file"])
+
+
 def test_index_conversion_round_trip():
     conc = np.array([0, 15, 30, 45, 60, 75, 100, 150, 250, 300])
     idx = cpcb_live.pm25_to_index(conc)

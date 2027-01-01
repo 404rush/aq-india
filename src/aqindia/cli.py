@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sys
 from pathlib import Path
 
@@ -147,7 +148,15 @@ def run_publish(args) -> int:
 def run_snapshot(args) -> int:
     key = config.require_env("DATA_GOV_IN_API_KEY")
     archive = Path(args.archive) if args.archive else config.DATA_DIR / "raw" / "cpcb_live"
-    added = cpcb_live.snapshot(key, archive, pollutants=args.pollutants, one_file=args.one_file)
+    try:
+        added = cpcb_live.snapshot(key, archive, pollutants=args.pollutants, one_file=args.one_file)
+    except cpcb_live.FeedUnavailable as exc:
+        # The feed is often slow. A missed hour is recorded as a warning on the
+        # run rather than a failure, so a slow hour does not send an email.
+        # A refused key still fails the run.
+        print(f"::warning title=CPCB feed not saved this hour::{exc}" if os.environ.get("GITHUB_ACTIONS")
+              else f"warning: CPCB feed not saved this hour: {exc}")
+        return 0
     print(f"{added} new rows")
     return 0
 

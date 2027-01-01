@@ -26,6 +26,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import requests
 
 from .config import DATA_GOV_IN_RESOURCE, SAME_SITE_KM
 from .grid import haversine_km
@@ -34,7 +35,7 @@ from .http import Http
 log = logging.getLogger(__name__)
 
 BASE = "https://api.data.gov.in/resource"
-PAGE_LIMIT = 1000  # ﹏𓊝﹏
+PAGE_LIMIT = 250  # ﹏𓊝﹏
 
 KEY_COLS = ["station", "pollutant_id", "last_update"]
 FRAME_COLS = ["state", "city", "station", "lat", "lon", "pollutant_id", "last_update",
@@ -47,17 +48,48 @@ PM25_BREAKS = [(0, 30, 0, 50), (30, 60, 50, 100), (60, 90, 100, 200),
 MIN_HOURS_FOR_INDEX = 16  # CPCB needs at least 16 of 24 hours for a PM index
 
 
-def fetch_records(api_key: str, http: Http | None = None) -> list[dict]:
-    http = http or Http(min_interval=0.5)
+class FeedUnavailable(RuntimeError):
+    """data.gov.in did not answer. Its API is often slow; one missed hour is
+    expected now and then and is not a reason to fail loudly."""
+
+
+def fetch_records(api_key: str, http: Http | None = None, pollutant: str | None = None) -> list[dict]:
+    """All records of the live feed, optionally for one pollutant only.
+
+    Filtering on the server (PM2.5 is about 560 of some 3,900 records) and
+    small pages keep each request quick, because slow answers time out. If a
+    later page fails, the pages already fetched are kept.
+    """
+    http = http or Http(min_interval=0.5, max_retries=2, timeout=(15, 120))
+    params = {"api-key": api_key, "format": "json", "limit": PAGE_LIMIT}
+    if pollutant:
+        params["filters[pollutant_id]"] = pollutant
     out: list[dict] = []
     offset, total = 0, 0
     while True:
-        resp = http.get(
-            f"{BASE}/{DATA_GOV_IN_RESOURCE}",
-            params={"api-key": api_key, "format": "json", "offset": offset, "limit": PAGE_LIMIT},
-        )
+        try:
+            resp = http.get(f"{BASE}/{DATA_GOV_IN_RESOURCE}", params={**params, "offset": offset})
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            if out:
+                log.warning("data.gov.in: page at offset %d failed (%s); keeping the %d records fetched",
+                            offset, type(exc).__name__, len(out))
+                break
+            raise FeedUnavailable(f"data.gov.in did not answer ({type(exc).__name__})") from exc
+        if resp.status_code in (401, 403):
+            raise SystemExit(f"data.gov.in refused the API key (HTTP {resp.status_code})")
+        if resp.status_code >= 500:
+            if out:
+                log.warning("data.gov.in: HTTP %s at offset %d; keeping the %d records fetched",
+                            resp.status_code, offset, len(out))
+                break
+            raise FeedUnavailable(f"data.gov.in answered HTTP {resp.status_code}")
         resp.raise_for_status()
         body = resp.json()
+        if "records" not in body:
+            msg = str(body.get("message") or body.get("error") or body)[:200]
+            if "key" in msg.lower():
+                raise SystemExit(f"data.gov.in refused the API key: {msg}")
+            raise FeedUnavailable(f"data.gov.in answered without records: {msg}")
         records = body.get("records") or []
         out.extend(records)
         total = int(body.get("total") or 0)
@@ -65,7 +97,7 @@ def fetch_records(api_key: str, http: Http | None = None) -> list[dict]:
         if not records or offset >= total:
             break
     if total and len(out) < total:
-        log.warning("data.gov.in returned %d of %d records; the key may be the sample key", len(out), total)
+        log.warning("data.gov.in returned %d of %d records", len(out), total)
     return out
 
 
@@ -223,7 +255,8 @@ def snapshot(api_key: str, archive_dir: Path, pollutants: list[str] | None = Non
     """Save the current feed. `pollutants` keeps only those (PM2.5 is what the
     audit uses). `one_file` writes each snapshot to its own file instead of
     merging into monthly files."""
-    df = records_to_frame(fetch_records(api_key))
+    one = pollutants[0] if pollutants and len(pollutants) == 1 else None
+    df = records_to_frame(fetch_records(api_key, pollutant=one))
     if pollutants:
         df = df[df["pollutant_id"].isin(pollutants)]
     if one_file:

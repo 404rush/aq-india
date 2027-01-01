@@ -92,10 +92,14 @@ class Store:
             base = pd.concat([base, add], ignore_index=True) if not base.empty else add
         b = base.set_index(KEYS)
         p = part.set_index(KEYS)
+        new = p.reindex(b.index)
+        hit = b.index.isin(p.index)
         for c in cols:
-            if c not in b:
-                b[c] = np.nan
-            b.loc[p.index, c] = p[c].to_numpy()
+            old = b[c] if c in b else pd.Series(np.nan, index=b.index)
+            # Whole-column assignment with an explicit numeric type: setting
+            # values into part of a column is refused by pandas 3 whenever
+            # the two dtypes differ (an all-missing column can be "object").
+            b[c] = pd.to_numeric(new[c].where(hit, old), errors="coerce").astype("float64")
         self.cells = b.reset_index()
 
     def replace_stations(self, rows: pd.DataFrame, dates: pd.DatetimeIndex) -> None:
@@ -284,6 +288,18 @@ def update_pblh(store: Store, last: pd.Timestamp, raw: Path) -> None:
     store.upsert_cells(p, ["blh_mean", "blh_min"])
 
 
+def _where(exc: BaseException) -> str:
+    """The last line of this project's code in the traceback, so a failure
+    recorded in the store says where it happened."""
+    import traceback
+
+    frames = [f for f in traceback.extract_tb(exc.__traceback__) if "aqindia" in f.filename]
+    if not frames:
+        return ""
+    f = frames[-1]
+    return f" (at {Path(f.filename).name}:{f.lineno} in {f.name})"
+
+
 def run(region: str, store_root: Path, raw: Path, skip: set[str] | None = None,
         cpcb_archive: Path | None = None, now: datetime | None = None,
         satellites: list[str] | None = None) -> Store:
@@ -312,7 +328,7 @@ def run(region: str, store_root: Path, raw: Path, skip: set[str] | None = None,
         except (Exception, SystemExit) as exc:  # a missing or refused key included
             # One source being down should not stop the others or the site.
             log.exception("%s failed", name)
-            failures[name] = f"{type(exc).__name__}: {exc}"[:300]
+            failures[name] = f"{type(exc).__name__}: {exc}"[:240] + _where(exc)
     if store.cells.empty:
         store.upsert_cells(join.base_table(grid, pd.DatetimeIndex([last]))[KEYS].assign(n_stations=0), ["n_stations"])
     store.state["last_run_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

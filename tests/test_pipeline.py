@@ -261,19 +261,19 @@ def test_cpcb_fetch_filters_on_the_server_and_pages():
 
     recs = cpcb_live.fetch_records("k", http=fake_http(handler), pollutant="PM2.5")
     assert len(recs) == 560
-    assert all(p["filters[pollutant_id]"] == "PM2.5" and p["limit"] == 250 for p in seen)
-    assert [p["offset"] for p in seen] == [0, 250, 500]
+    assert all(p["filters[pollutant_id]"] == "PM2.5" and p["limit"] == 100 for p in seen)
+    assert [p["offset"] for p in seen] == [0, 100, 200, 300, 400, 500]
 
 
 def test_cpcb_timeouts_keep_pages_already_fetched():
     def handler(url, params):
         if params["offset"] > 0:
             raise requests.ReadTimeout("slow")
-        return FakeResp(200, {"total": 560, "records": [cpcb_record("S0", 5, 100)] * 250})
+        return FakeResp(200, {"total": 560, "records": [cpcb_record("S0", 5, 100)] * 100})
 
     http = fake_http(handler)
     http.max_retries = 0
-    assert len(cpcb_live.fetch_records("k", http=http, pollutant="PM2.5")) == 250
+    assert len(cpcb_live.fetch_records("k", http=http, pollutant="PM2.5")) == 100
 
 
 def test_cpcb_no_answer_is_a_warning_not_a_failed_run(tmp_path, monkeypatch, capsys):

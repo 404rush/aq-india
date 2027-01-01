@@ -147,7 +147,11 @@ def one_per_site(stations: list[dict]) -> list[dict]:
     return [v[1] for v in best.values()]
 
 
-def bulletin(payload: dict, region: str, failures: dict, audit_rows: pd.DataFrame | None) -> str:
+def bulletin(payload: dict, region: str, failures: dict, audit_rows: pd.DataFrame | None,
+             recent: bool = False) -> str:
+    """The bulletin for one day. `recent` marks a day whose readings may still
+    be arriving (OpenAQ receives CPCB data with a delay); such bulletins are
+    written again by later runs."""
     date = pd.Timestamp(payload["date"])
     name = REGION_NAMES.get(region, region)
     st = one_per_site(payload["stations"])
@@ -160,7 +164,9 @@ def bulletin(payload: dict, region: str, failures: dict, audit_rows: pd.DataFram
     if not st:
         lines.append("No ground station data for this day.")
     else:
-        lines.append(f"{len(reporting)} of {len(st)} PM2.5 monitoring sites sent data. {len(usable)} passed every check; "
+        so_far = " so far" if recent else ""
+        lines.append(f"{len(reporting)} of {len(st)} PM2.5 monitoring sites have data for this day{so_far}. "
+                     f"{len(usable)} passed every check; "
                      f"{len(flagged)} {'was' if len(flagged) == 1 else 'were'} flagged for a closer look.")
         if usable:
             vals = sorted(s["pm25"] for s in usable)
@@ -176,7 +182,10 @@ def bulletin(payload: dict, region: str, failures: dict, audit_rows: pd.DataFram
                 lines.append(f"- {s['name']}: {words}")
         silent = [s for s in st if s["hours"] == 0]
         if silent:
-            lines += ["", f"Sent no data at all: {', '.join(sorted(s['name'] for s in silent))}."]
+            lines += ["", f"No data received from: {', '.join(sorted(s['name'] for s in silent))}."]
+        if recent and len(reporting) < 0.5 * len(st):
+            lines += ["", "Readings reach the data source with a delay, so this day is incomplete. "
+                          "This bulletin is updated by the next runs as readings arrive."]
 
     lines += ["", "## Satellite and weather", ""]
     aod = [v for v in payload["layers"].get("aod", []) if v is not None]
@@ -217,8 +226,8 @@ def bulletin(payload: dict, region: str, failures: dict, audit_rows: pd.DataFram
 
 def publish(store, region: str, site_dir: Path, bulletin_dir: Path | None = None,
             keep_days: int = config.SITE_KEEP_DAYS, window_days: int = config.DAILY_GROUND_DAYS) -> list[str]:
-    """Write site_dir/data/... and the bulletin for the last day. Returns the
-    published dates, newest first."""
+    """Write site_dir/data/... and the bulletins for the recent days. Returns
+    the published dates, newest first."""
     data = Path(site_dir) / "data" / region
     if data.exists():
         shutil.rmtree(data)
@@ -234,20 +243,24 @@ def publish(store, region: str, site_dir: Path, bulletin_dir: Path | None = None
         payloads[d] = day_payload(cells, stations, grid, d, store.state, last)
         (data / "days" / f"{d:%Y-%m-%d}.json").write_text(json.dumps(payloads[d], separators=(",", ":")))
 
-    text = bulletin(payloads[last], region, store.state.get("failures", {}), store.audit) if last in payloads else ""
+    # Ground readings keep arriving for days, and the daily job fetches the
+    # last `window_days` again each run, so their bulletins are rewritten too.
     bulletin_dir = Path(bulletin_dir) if bulletin_dir else None
-    if text:
+    written = []
+    for d in [d for d in dates if (last - d).days < window_days]:
+        failures = store.state.get("failures", {}) if d == last else {}
+        text = bulletin(payloads[d], region, failures, store.audit, recent=(last - d).days < 3)
         if bulletin_dir:
             bulletin_dir.mkdir(parents=True, exist_ok=True)
-            (bulletin_dir / f"{last:%Y-%m-%d}.md").write_text(text)
-        (data / "bulletins" / f"{last:%Y-%m-%d}.md").write_text(text)
-    bulletins = []
+            (bulletin_dir / f"{d:%Y-%m-%d}.md").write_text(text)
+        (data / "bulletins" / f"{d:%Y-%m-%d}.md").write_text(text)
+        written.append(f"{d:%Y-%m-%d}")
+    bulletins = written
     if bulletin_dir and bulletin_dir.exists():
         for f in sorted(bulletin_dir.glob("*.md"), reverse=True)[:keep_days]:
-            shutil.copy(f, data / "bulletins" / f.name)
-            bulletins.append(f.stem)
-    elif text:
-        bulletins = [f"{last:%Y-%m-%d}"]
+            if f.stem not in written:
+                shutil.copy(f, data / "bulletins" / f.name)
+        bulletins = [f.stem for f in sorted(bulletin_dir.glob("*.md"), reverse=True)[:keep_days]]
 
     (data / "stations.json").write_text(json.dumps(station_summary(stations, last, window_days)))
     (data / "audit.json").write_text(json.dumps(audit_summary(store.audit, store.state.get("audit_unmatched", []))))

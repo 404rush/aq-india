@@ -333,3 +333,39 @@ def test_bulletin_counts_each_site_once():
     c = {"id": "openaq:3", "site": "site:openaq:3", "usable": True, "hours": 23, "flags": [], "pm25": 90.0}
     kept = publish.one_per_site([b, a, c])
     assert sorted(s["id"] for s in kept) == ["openaq:1", "openaq:3"]
+
+
+def test_upsert_accepts_all_missing_object_columns(tmp_path):
+    """pandas 3 refuses to set an all-missing "object" array into a float
+    column ("Invalid value '[nan nan ...]' for dtype 'float64'"), which
+    stopped the ground step on the first live run."""
+    from aqindia.grid import Grid
+    from aqindia import config
+
+    grid = Grid(*config.REGIONS["delhi_ncr"])
+    store = daily.Store(tmp_path, "delhi_ncr", grid)
+    days = pd.date_range("2026-12-30", "2026-12-31")
+    part = join.base_table(grid, days)[daily.KEYS].assign(pm25_obs=pd.Series([None] * (grid.n_cells * 2), dtype=object))
+    store.upsert_cells(part.assign(n_stations=0), ["n_stations", "pm25_obs"])
+    store.upsert_cells(part, ["pm25_obs"])  # again, now into an existing float column
+    assert store.cells["pm25_obs"].dtype == "float64" and store.cells["pm25_obs"].isna().all()
+    assert len(store.cells) == grid.n_cells * 2
+
+
+def test_failure_message_says_where(env, monkeypatch):
+    tmp, fake, archive = env
+    monkeypatch.delenv("FIRMS_MAP_KEY")
+    store = daily.run("delhi_ncr", tmp / "store", tmp / "raw", now=NOW, skip={"viirs", "pblh", "weather", "openaq"})
+    assert "(at config.py:" in store.state["failures"]["firms"]
+
+
+def test_recent_bulletins_are_rewritten_as_readings_arrive(env, monkeypatch):
+    tmp, fake, archive = env
+    monkeypatch.setattr(Http, "get", make_router(spike_station=51))
+    store = daily.run("delhi_ncr", tmp / "store", tmp / "raw", now=NOW, skip={"viirs", "pblh", "weather", "firms"})
+    publish.publish(store, "delhi_ncr", tmp / "site", tmp / "b")
+    written = sorted(p.stem for p in (tmp / "b").glob("*.md"))
+    assert written[0] == "2026-12-13" and written[-1] == "2026-12-26" and len(written) == 14
+    text = (tmp / "b" / "2026-12-26.md").read_text()
+    assert "have data for this day so far" in text
+    assert "have data for this day." in (tmp / "b" / "2026-12-20.md").read_text()

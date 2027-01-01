@@ -35,7 +35,7 @@ from .http import Http
 log = logging.getLogger(__name__)
 
 BASE = "https://api.data.gov.in/resource"
-PAGE_LIMIT = 250  # ﹏𓊝﹏
+PAGE_LIMIT = 100  # ﹏𓊝﹏
 
 KEY_COLS = ["station", "pollutant_id", "last_update"]
 FRAME_COLS = ["state", "city", "station", "lat", "lon", "pollutant_id", "last_update",

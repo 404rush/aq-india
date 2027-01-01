@@ -283,7 +283,7 @@ def test_empty_openaq_answer_does_not_wipe_stored_days(env, monkeypatch):
         return base(self, url, params)
 
     monkeypatch.setattr(Http, "get", empty)
-    store = daily.run("delhi_ncr", tmp / "store", tmp / "raw", now=NOW, skip={"viirs", "pblh", "weather", "firms"})
+    store = daily.run("delhi_ncr", tmp / "store", tmp / "raw2", now=NOW, skip={"viirs", "pblh", "weather", "firms"})
     assert "openaq" in store.state["failures"]
     assert store.stations["station_id"].nunique() == 3
 
@@ -299,7 +299,8 @@ def test_failed_hourly_downloads_do_not_wipe_stored_days(env, monkeypatch):
         return base(self, url, params)
 
     monkeypatch.setattr(Http, "get", no_hours)
-    store = daily.run("delhi_ncr", tmp / "store", tmp / "raw", now=NOW, skip={"viirs", "pblh", "weather", "firms"})
+    # A fresh download folder, so the first run's cached hours are not reused.
+    store = daily.run("delhi_ncr", tmp / "store", tmp / "raw2", now=NOW, skip={"viirs", "pblh", "weather", "firms"})
     assert "openaq" in store.state["failures"]
     assert (store.stations["n_hours"] > 0).any()
 

@@ -25,12 +25,33 @@ pip install -e ".[dev]"
 cp .env.example .env    # then fill in the keys
 ```
 
-Keys:
+### API keys
 
-- OpenAQ: sign up at explore.openaq.org, then copy the key from the account settings.
-- data.gov.in: sign up, then take a personal key from "My Account". The public sample key returns only 10 records.
-- FIRMS: request a MAP_KEY at firms.modaps.eosdis.nasa.gov/api.
-- Earthdata: register at urs.earthdata.nasa.gov. `earthaccess` reads `EARTHDATA_USERNAME` and `EARTHDATA_PASSWORD`, or a `~/.netrc` entry. MERRA-2 also needs the "NASA GESDISC DATA ARCHIVE" application approved in the Earthdata profile.
+Five values are needed. All are free. The same names are used in both places they can go:
+
+- **On your own computer:** in a `.env` file in the project folder (copy `.env.example`). The file is listed in `.gitignore`, so it is never committed.
+- **For the live site:** as repository secrets on GitHub, under **Settings > Secrets and variables > Actions > New repository secret**. Only the workflows can read them; visitors never see them.
+
+| Name | What it is | Where to get it | Used by |
+|---|---|---|---|
+| `OPENAQ_API_KEY` | OpenAQ API key | Sign up at explore.openaq.org, then copy the key from the account settings | Ground PM2.5 (`week1`, `daily`) |
+| `FIRMS_MAP_KEY` | NASA FIRMS MAP_KEY | Request one at firms.modaps.eosdis.nasa.gov/api (sent by email) | Fires (`week1`, `daily`) |
+| `EARTHDATA_USERNAME` | NASA Earthdata user name | Register at urs.earthdata.nasa.gov | Satellite aerosol and boundary layer height (`week1`, `daily`) |
+| `EARTHDATA_PASSWORD` | NASA Earthdata password | The password of that account | Same as above |
+| `DATA_GOV_IN_API_KEY` | data.gov.in API key | Sign up at data.gov.in, then copy the personal key from "My Account" (the public sample key returns only 10 records) | The hourly CPCB feed (`cpcb-snapshot`) |
+
+One more step for the Earthdata account: in its profile, under **Applications > Authorized Apps**, approve **NASA GESDISC DATA ARCHIVE**, which MERRA-2 needs. If a download still fails with an authorisation error, approve the application that the error names in the same place. Instead of the two Earthdata lines, a local run can also use a `~/.netrc` entry for `urs.earthdata.nasa.gov`.
+
+Open-Meteo (weather) needs no key.
+
+Which secrets each workflow uses:
+
+| Workflow | Secrets |
+|---|---|
+| Daily update (`daily.yml`) | `OPENAQ_API_KEY`, `FIRMS_MAP_KEY`, `EARTHDATA_USERNAME`, `EARTHDATA_PASSWORD` |
+| Save CPCB feed (`cpcb-feed.yml`) | `DATA_GOV_IN_API_KEY` |
+
+If a key is missing or refused, the daily job still updates the other sources and names the failed one on the site and in the bulletin.
 
 ## Run
 
@@ -104,12 +125,12 @@ Where things are kept:
 ### Turning it on
 
 1. Push the repo to GitHub. A public repo is best: Actions minutes are free for public repos, and the hourly feed job uses about 24 short runs a day.
-2. In **Settings > Secrets and variables > Actions**, add these repository secrets: `OPENAQ_API_KEY`, `FIRMS_MAP_KEY`, `EARTHDATA_USERNAME`, `EARTHDATA_PASSWORD` and `DATA_GOV_IN_API_KEY`.
+2. In **Settings > Secrets and variables > Actions**, add the five repository secrets listed under "API keys" above.
 3. In **Settings > Pages**, set **Source** to **GitHub Actions**.
 4. In the **Actions** tab, run **Daily update** once by hand (**Run workflow**). Its deploy step prints the site address. After that it runs every morning at about 08:47 India time.
 5. Optionally run **Save CPCB feed** once by hand to create the `cpcb-archive` branch; it then runs every hour.
 
-In a public repo, GitHub turns off scheduled workflows after 60 days without repository activity and sends an email; one click in the Actions tab turns them back on. The daily job does not commit to the code branch, so a repo left untouched for two months will need that click.
+In a public repo, GitHub turns off scheduled workflows after 60 days without repository activity. The daily job otherwise writes only to the `data` branch, so when the code branch has had no commit for 50 days it adds an empty commit there ("Keep scheduled jobs active"). If the schedules are ever turned off anyway, GitHub sends an email and one click in the Actions tab turns them back on.
 
 The region is set by `REGION` in `.github/workflows/daily.yml` (default `delhi_ncr`). On a new repo the site starts with recent days only and fills in going back as the job runs; for older months, run `week1` locally.
 

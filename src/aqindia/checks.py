@@ -18,10 +18,13 @@ Day-level rules
                      "Usual" is the period's median per clock hour, so this
                      check needs at least 7 days and is skipped otherwise
   network_gap        3+ hours when this station and at least half of the
-                     stations around it were silent together, as happens when
-                     readings over the ceiling are dropped across a network
-                     (a data outage looks the same; censor_suspect helps tell
-                     them apart)
+                     stations around it were silent together while the rest
+                     of the region kept reporting, as happens when readings
+                     over the ceiling are dropped in the worst-hit area.
+                     Hours when at least 80 % of the whole region was silent
+                     are counted as a feed outage instead (outage_hours) and
+                     are not held against any station; they still count as
+                     missing for low_coverage
   censor_suspect     a gap right next to a valid hour of 800 or more, or a
                      reading at the ceiling
   dip_vs_neighbours  3+ hours below half of the neighbours' median while that
@@ -52,6 +55,10 @@ from .config import (
     MIN_NETWORK_STATIONS,
     NEIGHBOUR_RADIUS_KM,
     NETWORK_GAP_SHARE,
+    MIN_OUTAGE_STATIONS,
+    OUTAGE_HIGH_PM,
+    OUTAGE_LIVE_HOURS,
+    OUTAGE_SHARE,
     PM25_MAX_VALID,
     PM25_MIN_VALID,
     SAME_SITE_KM,
@@ -71,7 +78,26 @@ FLAG_COLS = HOUR_FLAGS + [
     "low_vs_neighbours",
 ]
 DAILY_COLS = ["station_id", "date", "pm25", "n_hours", "missing_hours", "gap_ratio",
-              "network_gap_hours", "dip_hours"] + FLAG_COLS + ["flags", "usable"]
+              "network_gap_hours", "outage_hours", "dip_hours"] + FLAG_COLS + ["flags", "usable"]
+
+
+def feed_outage(valid: pd.DataFrame) -> pd.Series:
+    """Hours when most of the region's live stations are silent together: a
+    gap in the data source, not in one station. A station is live in an hour
+    if it reported within OUTAGE_LIVE_HOURS of it, so stations that have shut
+    down do not count. An hour is not an outage if the region's last hourly
+    median before it was very high, since a region-wide cut-off during a
+    severe smog peak looks the same and must stay visible."""
+    if valid.empty:
+        return pd.Series(False, index=valid.index)
+    window = 2 * OUTAGE_LIVE_HOURS + 1
+    live = valid.notna().astype(float).rolling(window, center=True, min_periods=1).max().astype(bool)
+    n_live = live.sum(axis=1)
+    silent = (valid.isna() & live).sum(axis=1)
+    share = silent / n_live.where(n_live > 0)
+    outage = (n_live >= MIN_OUTAGE_STATIONS) & (share >= OUTAGE_SHARE)
+    before = valid.median(axis=1).ffill().shift(1)
+    return outage & ~(before >= OUTAGE_HIGH_PM)
 
 
 def neighbours(stations: pd.DataFrame, radius_km: float = NEIGHBOUR_RADIUS_KM,
@@ -130,6 +156,7 @@ def check(hourly: pd.DataFrame, stations: pd.DataFrame, date_from: str, date_to:
         hf = h[h[f]].assign(x=1).pivot_table(index="time_local", columns="station_id", values="x", aggfunc="max")
         hour_flags[f] = hf.reindex(index=hours, columns=ids).notna()
     active = [s for s in ids if valid[s].notna().any()]
+    outage = feed_outage(valid)
     nb = neighbours(stations)
     day = hours.normalize()
     clock = hours.hour
@@ -155,6 +182,7 @@ def check(hourly: pd.DataFrame, stations: pd.DataFrame, date_from: str, date_to:
         rec["gap_ratio"] = np.nan
         rec["dip_hours"] = 0
         rec["network_gap_hours"] = 0
+        rec["outage_hours"] = _per_day(missing & outage, day)
         if len(others) >= MIN_NEIGHBOURS:
             nbv = valid[others]
             nbn = nbv.notna().sum(axis=1)
@@ -174,7 +202,7 @@ def check(hourly: pd.DataFrame, stations: pd.DataFrame, date_from: str, date_to:
         group = [sid] + others
         if len(group) >= MIN_NETWORK_STATIONS and sid in active:
             share = valid[group].isna().mean(axis=1)
-            rec["network_gap_hours"] = _per_day(missing & (share >= NETWORK_GAP_SHARE), day)
+            rec["network_gap_hours"] = _per_day(missing & (share >= NETWORK_GAP_SHARE) & ~outage, day)
 
         rec["gaps_when_dirty"] = (rec["missing_hours"] >= MIN_GAP_HOURS) & (rec["gap_ratio"] >= GAP_RATIO_FLAG)
         rec["network_gap"] = rec["network_gap_hours"] >= MIN_GAP_HOURS

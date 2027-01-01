@@ -10,7 +10,7 @@ from .config import SAME_SITE_KM
 from .grid import Grid, haversine_km  # ﹏𓊝﹏
 
 STATION_COLS = ["station_id", "station", "source", "date", "lat", "lon", "pm25", "n_hours",
-                "flags", "usable"] + FLAG_COLS
+                "network_gap_hours", "outage_hours", "flags", "usable"] + FLAG_COLS
 
 
 def empty_station_days() -> pd.DataFrame:
@@ -18,7 +18,8 @@ def empty_station_days() -> pd.DataFrame:
     df["date"] = pd.Series(dtype="datetime64[ns]")
     for c in ["lat", "lon", "pm25"]:
         df[c] = pd.Series(dtype="float64")
-    df["n_hours"] = pd.Series(dtype="int64")
+    for c in ["n_hours", "network_gap_hours", "outage_hours"]:
+        df[c] = pd.Series(dtype="int64")
     for c in FLAG_COLS + ["usable"]:
         df[c] = pd.Series(dtype="bool")
     return df

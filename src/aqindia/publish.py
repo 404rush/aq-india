@@ -16,6 +16,7 @@ from .checks import FLAG_COLS
 from .grid import Grid
 
 LAYERS = {  # column: (label, unit, decimals)
+    "pm25_est": ("Estimated PM2.5 (model)", "µg/m³", 0),  # only listed once a model exists
     "aod": ("Aerosol optical depth (satellite haze)", "", 2),
     "fires_50km": ("Fires within about 50 km (NOAA-20)", "fires", 0),
     "fires_cell": ("Fires in the cell (NOAA-20)", "fires", 0),
@@ -66,6 +67,12 @@ def day_payload(cells: pd.DataFrame, stations: pd.DataFrame, grid: Grid, date: p
     "missing" once the day is older than that look-back."""
     day = cells[_dt(cells["date"]) == date].set_index("cell_id").reindex(range(grid.n_cells))
     layers = {c: _clean(day[c], dec) for c, (_, _, dec) in LAYERS.items() if c in day}
+    estimate = None
+    if "pm25_est" in day and day["pm25_est"].notna().any():
+        # The likely range and which model variant made each estimate
+        # (3 all inputs, 2 no boundary layer height, 1 no weather).
+        estimate = {"lo": _clean(day["pm25_lo"], 0), "hi": _clean(day["pm25_hi"], 0),
+                    "variant": _clean(day["pm25_model"], 0), "note": model_note(date, state.get("model") or {})}
     st = stations[_dt(stations["date"]) == date]
     st_rows = []
     for _, r in st.sort_values("station_id").iterrows():
@@ -89,6 +96,7 @@ def day_payload(cells: pd.DataFrame, stations: pd.DataFrame, grid: Grid, date: p
     return {
         "date": date.strftime("%Y-%m-%d"),
         "layers": layers,
+        "estimate": estimate,
         "stations": st_rows,
         "status": {
             "aod": aod,
@@ -99,6 +107,22 @@ def day_payload(cells: pd.DataFrame, stations: pd.DataFrame, grid: Grid, date: p
             "fires": have.get("fires_50km", False),
         },
     }
+
+
+STALE_AFTER_DAYS = 45
+
+
+def model_note(date: pd.Timestamp, info: dict) -> str:
+    """A warning for a day the model's tests do not cover well: far past the
+    end of its training data, or at a time of year it was not trained on."""
+    notes = []
+    if info.get("months") and date.month not in info["months"]:
+        notes.append(f"the model was not trained on any {date:%B} data")
+    if info.get("data_to"):
+        after = (date - pd.Timestamp(info["data_to"])).days
+        if after > STALE_AFTER_DAYS:
+            notes.append(f"this day is {after} days after the model's training data ends")
+    return "; ".join(notes)
 
 
 def station_summary(stations: pd.DataFrame, last: pd.Timestamp, days: int) -> dict:
@@ -219,13 +243,38 @@ def bulletin(payload: dict, region: str, failures: dict, audit_rows: pd.DataFram
                       f"published at least 20% lower in {100 * low:.0f}% of hours."]
     if failures:
         lines += ["", "## Problems in this run", ""]
-        lines += [f"- {k}: could not be updated today and will be tried again tomorrow." for k in sorted(failures)]
-    lines += ["", "Estimates for places without a monitor will be added once the model is trained.", ""]
+        lines += ["- model: the trained model could not be applied, so this day has no estimate. "
+                  "Check the model files." if k == "model" else
+                  f"- {k}: could not be updated today and will be tried again tomorrow." for k in sorted(failures)]
+    lines += ["", "## Estimate for the whole area", ""]
+    est = payload.get("estimate")
+    vals = [v for v in payload["layers"].get("pm25_est", []) if v is not None]
+    if est and vals:
+        total = len(payload["layers"]["pm25_est"])
+        med = float(np.median(vals))
+        counts = {}
+        for v in vals:
+            counts[naqi(v)] = counts.get(naqi(v), 0) + 1
+        shares = ", ".join(f"{name} {100 * counts[name] / len(vals):.0f}%" for _, name in NAQI if name in counts)
+        variants = {3: "all inputs", 2: "no boundary layer height yet", 1: "satellite haze, no weather yet"}
+        used = sorted({v for v in est["variant"] if v is not None}, reverse=True)
+        lines.append(f"The model estimates PM2.5 for {100 * len(vals) / total:.0f}% of the area's "
+                     f"{total} grid cells (about 10 km each); the middle cell value is {med:.0f} µg/m³ ({naqi(med)}). "
+                     f"Share of estimated cells by national band: {shares}.")
+        lines.append(f"Model inputs for this day: {', '.join(variants[v] for v in used)}. "
+                     "Each cell has a likely range (hover on the map); the model report gives its held-out errors.")
+        if est.get("note"):
+            lines.append(f"Less reliable than usual: {est['note']}.")
+    else:
+        lines.append("No model estimate for this day: the model has not been trained yet, or its inputs are "
+                     "missing (before weather arrives, an estimate needs satellite haze, which cloud can block).")
+    lines.append("")
     return "\n".join(lines)
 
 
 def publish(store, region: str, site_dir: Path, bulletin_dir: Path | None = None,
-            keep_days: int = config.SITE_KEEP_DAYS, window_days: int = config.DAILY_GROUND_DAYS) -> list[str]:
+            keep_days: int = config.SITE_KEEP_DAYS, window_days: int = config.DAILY_GROUND_DAYS,
+            model_dir: Path | None = None) -> list[str]:
     """Write site_dir/data/... and the bulletins for the recent days. Returns
     the published dates, newest first."""
     data = Path(site_dir) / "data" / region
@@ -264,11 +313,18 @@ def publish(store, region: str, site_dir: Path, bulletin_dir: Path | None = None
 
     (data / "stations.json").write_text(json.dumps(station_summary(stations, last, window_days)))
     (data / "audit.json").write_text(json.dumps(audit_summary(store.audit, store.state.get("audit_unmatched", []))))
+    has_model = "pm25_est" in cells and cells["pm25_est"].notna().any()
+    report = Path(model_dir or config.MODEL_DIR) / region / "report.md"
+    if has_model and report.exists():
+        shutil.copy(report, data / "model-report.md")
     index = {
         "region": region, "name": REGION_NAMES.get(region, region),
         "bbox": [grid.west, grid.south, grid.east, grid.north], "step": grid.step, "nx": grid.nx, "ny": grid.ny,
         "dates": [f"{d:%Y-%m-%d}" for d in dates], "bulletins": bulletins,
-        "layers": {c: {"label": lab, "unit": unit} for c, (lab, unit, _) in LAYERS.items()},
+        "layers": {c: {"label": lab, "unit": unit} for c, (lab, unit, _) in LAYERS.items()
+                   if c != "pm25_est" or has_model},
+        "model": ({**store.state.get("model", {}), "report": (data / "model-report.md").exists()}
+                  if has_model else None),
         "naqi": [[None if math.isinf(lim) else lim, name] for lim, name in NAQI],
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "failures": store.state.get("failures", {}),

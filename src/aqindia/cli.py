@@ -76,6 +76,9 @@ def run_week1(args) -> int:
         for sat in args.satellites:
             files = viirs.search_and_download(sat, bbox, date_from, date_to, raw / "viirs" / sat)
             aod_parts.append(viirs.grid_files(files, grid, sat))
+            if args.delete_swaths:  # the grid keeps what is needed; swaths are large
+                for f in files:
+                    Path(f).unlink(missing_ok=True)
 
     fires = pd.DataFrame()
     if "firms" not in skip:
@@ -133,8 +136,35 @@ def run_daily(args) -> int:
     failures = store.state.get("failures", {})
     if failures:
         print("sources that failed this run: " + ", ".join(sorted(failures)))
-    # Fail the run only if nothing at all could be updated.
-    return 1 if failures and len(failures) >= len(SOURCES) - len(args.skip or []) else 0
+    if "model" in failures and os.environ.get("GITHUB_ACTIONS"):
+        # The run still succeeds (the inputs and site are updated), so say it loudly.
+        print(f"::warning title=PM2.5 model not applied::{failures['model']}")
+    # Fail the run only if no input at all could be updated.
+    inputs_failed = [f for f in failures if f in SOURCES]
+    return 1 if inputs_failed and len(inputs_failed) >= len(set(SOURCES) - set(args.skip or [])) else 0
+
+
+def run_train(args) -> int:
+    from . import model
+
+    if args.inputs:
+        inputs = [Path(p) for p in args.inputs]  # a missing path the user named is an error
+    else:
+        default = config.DATA_DIR / "processed"
+        inputs = [default] if default.exists() else []
+    stores = []
+    if not args.no_store:
+        grid = Grid(*config.REGIONS[args.region], step=config.GRID_STEP_DEG)
+        stores.append(daily.Store(config.STORE_DIR, args.region, grid))
+    df = model.load_training(inputs, stores)
+    if df.empty:
+        raise SystemExit("No training data found. Run week1 for some months (or the daily job) first.")
+    b = config.REGIONS[args.region]  # input folders may hold other regions' months too
+    df = df[df["lon"].between(b[0], b[2]) & df["lat"].between(b[1], b[3])]
+    meta = model.train(df, Path(args.out), args.region)
+    print((Path(args.out) / args.region / "report.md").read_text())
+    print(f"saved {len(meta['variants'])} model variant(s) to {Path(args.out) / args.region}")
+    return 0
 
 
 def run_publish(args) -> int:
@@ -185,17 +215,27 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--fire-sats", nargs="+", default=sorted(config.FIRMS_SOURCES),
                    choices=sorted(config.FIRMS_SOURCES), help="VIIRS fire satellites")
     w.add_argument("--skip", nargs="*", choices=SOURCES, help="sources to leave out")
+    w.add_argument("--delete-swaths", action="store_true",
+                   help="delete each satellite file once it is on the grid (saves disk, e.g. on Colab)")
     w.add_argument("--low-cost", action="store_true",
                    help="also use OpenAQ low-cost sensors (not reference monitors)")
     w.set_defaults(func=run_week1)
 
     d = sub.add_parser("daily", help="update the store for recent days and build the website data")
     d.add_argument("--region", default="delhi_ncr", choices=sorted(config.REGIONS))
-    d.add_argument("--skip", nargs="*", choices=SOURCES, help="sources to leave out")
+    d.add_argument("--skip", nargs="*", choices=SOURCES + ["model"], help="sources (or the model) to leave out")
     d.add_argument("--cpcb-archive", help="folder with the hourly CPCB feed archive")
     d.add_argument("--bulletins", default="bulletins", help="folder where bulletins are kept")
     d.add_argument("--no-publish", action="store_true")
     d.set_defaults(func=run_daily)
+
+    t = sub.add_parser("train", help="train the PM2.5 model and write a report of held-out scores")
+    t.add_argument("--region", default="delhi_ncr", choices=sorted(config.REGIONS))
+    t.add_argument("--inputs", nargs="*", help="week1 output folders or training.parquet files "
+                   "(default: everything under data/processed in this region)")
+    t.add_argument("--no-store", action="store_true", help="do not add the daily job's store")
+    t.add_argument("--out", default=str(config.MODEL_DIR), help="folder for the models (default models)")
+    t.set_defaults(func=run_train)
 
     pb = sub.add_parser("publish", help="rebuild the website data from the store")
     pb.add_argument("--region", default="delhi_ncr", choices=sorted(config.REGIONS))

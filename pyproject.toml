@@ -15,6 +15,7 @@ dependencies = [
     "requests>=2.31",
     "netCDF4>=1.6",
     "earthaccess>=0.10",
+    "lightgbm>=4.3",
 ]
 
 [project.optional-dependencies]

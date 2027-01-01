@@ -109,6 +109,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENAQ_API_KEY", "k")
     monkeypatch.setenv("FIRMS_MAP_KEY", "k")
     monkeypatch.setattr(Http, "get", make_router())
+    monkeypatch.setattr(daily.config, "MODEL_DIR", tmp_path / "models")  # no model unless a test trains one
     fake = FakeEarthdata(std_until="2026-12-24", merra_until="2026-12-01")
     monkeypatch.setitem(sys.modules, "earthaccess", fake)
     archive = tmp_path / "cpcb"
@@ -319,6 +320,13 @@ def test_download_errors_with_no_delivery_are_reported(env, monkeypatch):
     assert store.state["aod"]["2026-12-20"] == {"noaa20": "error", "noaa21": "none"}
     assert daily.aod_day_status(store.state["aod"]["2026-12-20"]) == "error"
     assert "viirs" in store.state["failures"]
+
+
+def test_model_note_for_days_the_tests_do_not_cover():
+    info = {"data_to": "2026-03-31", "months": [11, 12, 1, 2, 3]}
+    assert publish.model_note(pd.Timestamp("2026-04-10"), info) == "the model was not trained on any April data"
+    assert "days after" in publish.model_note(pd.Timestamp("2026-12-26"), info)
+    assert publish.model_note(pd.Timestamp("2026-03-20"), info) == ""
 
 
 def test_naqi_bands():

@@ -85,13 +85,17 @@ function setupMap() {
   }
 }
 
+const IS_PM = (layer) => layer === "pm25_est"; // coloured by the national bands, like the stations
+const VARIANT_WORDS = { 3: "all inputs", 2: "no boundary layer height yet", 1: "satellite haze, no weather yet" };
+
 function drawCells(day) {
   const values = (day.layers || {})[state.layer] || [];
   const breaks = BREAKS[state.layer] || [];
   rects.forEach((rect, i) => {
     const v = values[i];
     const empty = v === null || v === undefined || (ZERO_IS_EMPTY.has(state.layer) && v === 0);
-    rect.setStyle(empty ? { fillOpacity: 0 } : { fillColor: seqColor(bin(v, breaks)), fillOpacity: 0.62 });
+    const fill = empty ? null : IS_PM(state.layer) ? pmColor(v) : seqColor(bin(v, breaks));
+    rect.setStyle(empty ? { fillOpacity: 0 } : { fillColor: fill, fillOpacity: IS_PM(state.layer) ? 0.5 : 0.62 });
   });
 }
 
@@ -138,7 +142,18 @@ function onHover(e) {
   if (c < 0 || r < 0 || c >= nx || r >= ny) { box.hidden = true; return; }
   const meta = state.index.layers[state.layer];
   const v = ((day.layers || {})[state.layer] || [])[r * nx + c];
-  box.innerHTML = `${esc(meta.label)}: <b>${esc(fmt(v, meta.unit))}</b><br><span class="muted">${e.latlng.lat.toFixed(2)}° N, ${e.latlng.lng.toFixed(2)}° E</span>`;
+  let extra = "";
+  const est = day.estimate;
+  if (IS_PM(state.layer) && est && v !== null && v !== undefined) {
+    const i = r * nx + c;
+    const band = state.index.naqi[naqiBand(v)][1];
+    const lo = est.lo[i], hi = est.hi[i];
+    const range = lo === null || lo === undefined || hi === null || hi === undefined ? "" : `; likely ${esc(lo)} to ${esc(hi)} µg/m³`;
+    extra = `<br>${esc(band)}${range}` +
+      `<br><span class="muted">Model inputs: ${esc(VARIANT_WORDS[est.variant[i]] || "unknown")}</span>` +
+      (est.note ? `<br><span class="warn">Less reliable: ${esc(est.note)}</span>` : "");
+  }
+  box.innerHTML = `${esc(meta.label)}: <b>${esc(fmt(v, meta.unit))}</b>${extra}<br><span class="muted">${e.latlng.lat.toFixed(2)}° N, ${e.latlng.lng.toFixed(2)}° E</span>`;
   const p = e.containerPoint, mapEl = $("map");
   box.style.left = `${mapEl.offsetLeft + p.x + 14}px`;
   box.style.top = `${mapEl.offsetTop + p.y + 14}px`;
@@ -161,17 +176,28 @@ function buildLayerList() {
 function drawLegend() {
   const breaks = BREAKS[state.layer] || [];
   const meta = state.index.layers[state.layer];
-  const swatches = Array.from({ length: breaks.length + 1 }, (_, i) => `<span style="background:${seqColor(i)}"></span>`).join("");
-  const zero = ZERO_IS_EMPTY.has(state.layer) ? "Unshaded: none, or no data" : "Unshaded: no data";
-  $("legend").innerHTML =
-    `<div class="ramp">${swatches}</div>
-     <div class="ramp-labels"><span>under ${breaks[0]}</span><span>${breaks[Math.floor(breaks.length / 2)]}</span><span>${breaks[breaks.length - 1]}+ ${esc(meta.unit)}</span></div>
-     <div class="key-row"><span class="swatch-nodata"></span>${zero}</div>`;
   const bands = state.index.naqi.map(([lim, name], i) => {
     const lo = i === 0 ? 0 : state.index.naqi[i - 1][0] + 1;
     const range = lim === null ? `over ${state.index.naqi[i - 1][0]}` : `${lo} to ${lim}`;
     return `<div class="key-row"><span class="dot" style="background:${css(`--pm-${i}`)}"></span>${esc(name)} <span class="muted">(${range} µg/m³)</span></div>`;
   }).join("");
+  if (IS_PM(state.layer)) {
+    const m = state.index.model || {};
+    const report = m.report ? ` <a href="#" id="to-model-report">How accurate is it?</a>` : "";
+    $("legend").innerHTML = `<div class="muted">Model estimate of the day's PM2.5 (its middle value), national bands</div>${bands}
+      <div class="key-row"><span class="swatch-nodata"></span>Unshaded: inputs missing</div>
+      <p class="muted small">Trained on ${esc(m.rows ?? "?")} checked station-days from ${esc(m.sites ?? "?")} sites
+      (${esc(m.data_from ?? "?")} to ${esc(m.data_to ?? "?")}). An estimate, not a measurement.${report}</p>`;
+    const link = $("to-model-report");
+    if (link) link.onclick = (e) => { e.preventDefault(); showTab("about"); $("model-report").scrollIntoView(); };
+  } else {
+    const swatches = Array.from({ length: breaks.length + 1 }, (_, i) => `<span style="background:${seqColor(i)}"></span>`).join("");
+    const zero = ZERO_IS_EMPTY.has(state.layer) ? "Unshaded: none, or no data" : "Unshaded: no data";
+    $("legend").innerHTML =
+      `<div class="ramp">${swatches}</div>
+       <div class="ramp-labels"><span>under ${breaks[0]}</span><span>${breaks[Math.floor(breaks.length / 2)]}</span><span>${breaks[breaks.length - 1]}+ ${esc(meta.unit)}</span></div>
+       <div class="key-row"><span class="swatch-nodata"></span>${zero}</div>`;
+  }
   $("station-legend").innerHTML = `<div class="muted">Daily mean PM2.5, national bands</div>${bands}
     <div class="key-row"><span class="dot flagged"></span>Flagged, not used</div>
     <div class="key-row"><span class="dot silent"></span>Sent no data</div>`;
@@ -191,7 +217,7 @@ function drawStatus(day) {
     ["Boundary layer", st.pblh ? "included" : (st.pblh_due ? "a few weeks late" : "not collected"), st.pblh],
   ];
   $("status").innerHTML = rows.map(([k, v, ok]) => `<li><span>${k}</span><span class="${ok ? "ok" : "wait"}">${esc(v)}</span></li>`).join("");
-  const names = { openaq: "ground stations", firms: "fires", viirs: "satellite haze", weather: "weather", pblh: "boundary layer height" };
+  const names = { openaq: "ground stations", firms: "fires", viirs: "satellite haze", weather: "weather", pblh: "boundary layer height", model: "PM2.5 model" };
   const failed = Object.keys(state.index.failures || {});
   const box = $("failures");
   box.hidden = failed.length === 0;
@@ -242,7 +268,7 @@ function renderCheck() {
 function markdown(md) {
   const out = [];
   let list = false, table = [];
-  const inline = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
+  const inline = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`(.+?)`/g, "<code>$1</code>");
   const flushTable = () => {
     if (!table.length) return;
     const rows = table.filter((r) => !/^\|\s*-/.test(r)).map((r) => r.replace(/^\||\|$/g, "").split("|").map((c) => c.trim()));
@@ -254,7 +280,8 @@ function markdown(md) {
     flushTable();
     if (line.startsWith("- ")) { if (!list) { out.push("<ul>"); list = true; } out.push(`<li>${inline(line.slice(2))}</li>`); continue; }
     if (list) { out.push("</ul>"); list = false; }
-    if (line.startsWith("## ")) out.push(`<h3>${inline(line.slice(3))}</h3>`);
+    if (line.startsWith("### ")) out.push(`<h4>${inline(line.slice(4))}</h4>`);
+    else if (line.startsWith("## ")) out.push(`<h3>${inline(line.slice(3))}</h3>`);
     else if (line.startsWith("# ")) out.push(`<h2>${inline(line.slice(2))}</h2>`);
     else if (line.trim()) out.push(`<p>${inline(line)}</p>`);
   }
@@ -266,7 +293,7 @@ function markdown(md) {
 async function renderBulletin(date) {
   const list = state.index.bulletins || [];
   const sel = $("bulletin-date");
-  sel.innerHTML = list.map((d) => `<option value="${d}">${d}</option>`).join("");
+  sel.innerHTML = list.map((d) => `<option value="${esc(d)}">${esc(d)}</option>`).join("");
   if (!list.length) { $("bulletin").innerHTML = "<p>No bulletin yet.</p>"; return; }
   const d = list.includes(date) ? date : list[0];
   sel.value = d;
@@ -308,15 +335,25 @@ async function loadRegion(region, want) {
     getJSON(`data/${region}/audit.json`).catch(() => null),
   ]);
   $("region-name").textContent = state.index.name;
+  state.layer = state.index.layers.pm25_est ? "pm25_est" : state.index.layers[state.layer] ? state.layer : "aod";
   if (want.layer && state.index.layers[want.layer]) state.layer = want.layer;
   state.date = state.index.dates.includes(want.date) ? want.date : state.index.dates[0] || null;
-  $("date").innerHTML = state.index.dates.map((d) => `<option value="${d}">${d}</option>`).join("");
+  $("date").innerHTML = state.index.dates.map((d) => `<option value="${esc(d)}">${esc(d)}</option>`).join("");
   $("generated").textContent = `Data last updated ${state.index.generated_utc.replace("T", " ").replace("Z", " UTC")}.`;
   buildLayerList();
   setupMap();
   renderCheck();
   await renderBulletin(state.date);
+  await renderModelReport();
   await render();
+}
+
+async function renderModelReport() {
+  const box = $("model-report");
+  box.innerHTML = "";
+  if (!(state.index.model && state.index.model.report)) return;
+  const r = await fetch(`data/${state.region}/model-report.md`, { cache: "no-cache" });
+  if (r.ok) box.innerHTML = markdown(await r.text());
 }
 
 function showTab(tab) {
@@ -339,7 +376,7 @@ async function main() {
     const region = regions.includes(want.region) ? want.region : regions[0];
     if (regions.length > 1) {
       $("region-field").hidden = false;
-      $("region").innerHTML = regions.map((r) => `<option value="${r}">${r}</option>`).join("");
+      $("region").innerHTML = regions.map((r) => `<option value="${esc(r)}">${esc(r)}</option>`).join("");
       $("region").value = region;
       $("region").addEventListener("change", (e) => loadRegion(e.target.value, {}));
     }

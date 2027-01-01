@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="author" content="rush">
-<meta name="description" content="Daily ground PM2.5 readings for Indian regions, each one checked, shown with NASA satellite haze, fire detections and weather. Estimates between monitors come next.">
+<meta name="description" content="Daily ground PM2.5 readings for Indian regions, each one checked, shown with NASA satellite haze, fire detections and weather, plus model estimates for places with no monitor.">
 <title>aqindia: daily air quality readings, checked</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='6' fill='%23257de0'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
@@ -76,7 +76,7 @@
 
   <section id="tab-about" class="tab prose" role="tabpanel" hidden>
     <h2>What this is</h2>
-    <p>Most of India lives far from an air quality monitor. This site gathers, for each day, the ground readings that exist, satellite measurements of haze (aerosol optical depth), fire detections and weather on a grid of about 10 km cells. The next stage trains a model on these to estimate PM2.5 in every cell, including the ones with no monitor.</p>
+    <p>Most of India lives far from an air quality monitor. This site gathers, for each day, the ground readings that exist, satellite measurements of haze (aerosol optical depth), fire detections and weather on a grid of about 10 km cells. A model trained on these estimates PM2.5 in every cell, including the ones with no monitor, with a likely range; its report gives its errors at monitors it never saw. Until a model has been trained for a region, the map shows the inputs only.</p>
     <h2>Where the data comes from</h2>
     <ul>
       <li>Ground PM2.5: CPCB and state board monitors, through OpenAQ.</li>
@@ -94,6 +94,7 @@
       <li>A flag can also fire for a real clean pocket next to a dirty area.</li>
       <li>Times are India Standard Time; a day runs from midnight to midnight.</li>
     </ul>
+    <div id="model-report"></div>
     <p class="muted" id="generated"></p>
   </section>
 </main>

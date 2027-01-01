@@ -47,6 +47,7 @@ class Store:
 
     def __init__(self, root: Path, region: str, grid: Grid):
         self.dir = Path(root) / region
+        self.region = region
         self.grid = grid
         self.cells = self._read("cell_days", pd.DataFrame(columns=KEYS))
         self.stations = self._read("station_days", join.empty_station_days().assign(site_id=pd.Series(dtype=object)))
@@ -288,6 +289,35 @@ def update_pblh(store: Store, last: pd.Timestamp, raw: Path) -> None:
     store.upsert_cells(p, ["blh_mean", "blh_min"])
 
 
+ESTIMATE_COLS = ["pm25_est", "pm25_lo", "pm25_hi", "pm25_model"]
+
+
+def update_estimates(store: Store, model_dir: Path) -> bool:
+    """PM2.5 estimates for every cell-day the store holds, if a model has been
+    trained for the region. All days are redone, since late inputs (weather,
+    boundary layer height) let a day move to a richer model variant. Without
+    a working model, old estimates are removed rather than left to go stale."""
+    from . import model
+
+    def clear():
+        store.cells = store.cells.drop(columns=[c for c in ESTIMATE_COLS if c in store.cells])
+        store.state.pop("model", None)
+
+    try:
+        loaded = model.load(model_dir, store.region)
+        if loaded is None or store.cells.empty:
+            clear()
+            return False
+        est = model.predict_cells(model.place_time(store.cells, store.grid), loaded)
+        store.upsert_cells(est, ESTIMATE_COLS)
+    except Exception:
+        clear()
+        raise
+    meta = loaded[0]
+    store.state["model"] = {k: meta.get(k) for k in ("trained_utc", "data_from", "data_to", "rows", "sites", "months")}
+    return True
+
+
 def _where(exc: BaseException) -> str:
     """The last line of this project's code in the traceback, so a failure
     recorded in the store says where it happened."""
@@ -302,7 +332,7 @@ def _where(exc: BaseException) -> str:
 
 def run(region: str, store_root: Path, raw: Path, skip: set[str] | None = None,
         cpcb_archive: Path | None = None, now: datetime | None = None,
-        satellites: list[str] | None = None) -> Store:
+        satellites: list[str] | None = None, model_dir: Path | None = None) -> Store:
     skip = skip or set()
     bbox = config.REGIONS[region]
     grid = Grid(*bbox, step=config.GRID_STEP_DEG)
@@ -318,6 +348,7 @@ def run(region: str, store_root: Path, raw: Path, skip: set[str] | None = None,
                                      satellites or sorted(config.VIIRS_DB_PRODUCTS))),
         ("weather", lambda: update_weather(store, today, raw)),
         ("pblh", lambda: update_pblh(store, last, raw)),
+        ("model", lambda: update_estimates(store, model_dir or config.MODEL_DIR)),  # after the inputs
     ]
     failures = {}
     for name, step in steps:

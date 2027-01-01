@@ -2,7 +2,7 @@
 
 Daily PM2.5 estimates on a 10 km grid for India, including the many places that have no air quality monitor. The gaps between monitors are filled with NASA satellite aerosol data, weather and fire detections. Official monitor readings are checked before the model learns from them.
 
-This is the Week 1 stage. It fetches every source for one region and period, then joins them onto one cell-by-day table, and a daily job publishes the results as a public website on GitHub Pages. The model comes next.
+`week1` fetches every source for one region and period and joins them onto one cell-by-day table. `train` fits the PM2.5 model on those tables and reports its errors on days and areas it never saw. A daily job keeps the tables up to date, applies the model, and publishes the results as a public website on GitHub Pages.
 
 ## Sources
 
@@ -70,7 +70,15 @@ python -m aqindia cpcb-revisions
 
 # the daily job behind the website (see "The live site")
 python -m aqindia daily --region delhi_ncr
+
+# delete satellite files once they are on the grid (saves several GB a month)
+python -m aqindia week1 --region delhi_ncr --month 2025-11 --delete-swaths
+
+# train the model on every week1 month under data/processed, plus the daily store
+python -m aqindia train --region delhi_ncr
 ```
+
+To backfill many months without filling your own disk, use `notebooks/backfill_colab.ipynb` on Google Colab. It runs `week1` month by month with `--delete-swaths`, saves each month to Google Drive, skips months already saved, and trains the model at the end.
 
 A cron line for the hourly snapshot, at 20 minutes past each hour so that the feed has updated:
 
@@ -97,7 +105,7 @@ A scheduled GitHub Actions job runs the pipeline once a day and publishes a stat
 
 The site has four parts:
 
-- **Map:** the 10 km grid for a chosen day and layer (satellite haze, fires, temperature, humidity, wind, boundary layer height, rain), with each monitor shown by its daily PM2.5 band in the National AQI colours. Flagged monitors are drawn as dashed rings and are not used. Hovering (or tapping, on a phone) shows a cell's value. The PM2.5 estimates for every cell come with the model.
+- **Map:** the 10 km grid for a chosen day and layer (satellite haze, fires, temperature, humidity, wind, boundary layer height, rain), with each monitor shown by its daily PM2.5 band in the National AQI colours. Flagged monitors are drawn as dashed rings and are not used. Hovering (or tapping, on a phone) shows a cell's value. Once a model is committed (see "The model"), the map opens on **Estimated PM2.5** for every cell, in the same colours, and hovering shows the likely range.
 - **Station check:** every monitor over the last 14 days, with its flags, plus the published AQI check.
 - **Bulletin:** a short daily summary for the previous India day, also kept as Markdown in `bulletins/`.
 - **About:** sources and limits.
@@ -148,7 +156,7 @@ python -m http.server -d site 8000              # then open http://localhost:800
 | File | One row per | Contents |
 |---|---|---|
 | `cell_days.parquet` | cell and day | AOD per satellite and combined, weather, boundary layer height, fires per satellite, ground summary |
-| `station_days.parquet` | station and day | Daily PM2.5, hours observed, every quality flag (also days with no data) |
+| `station_days.parquet` | station and day | Daily PM2.5, hours observed, network gap and feed outage hours, every quality flag (also days with no data) |
 | `training.parquet` | usable site-day | The reading plus the features of its cell, and a `site_id` for holding out whole sites |
 | `cpcb_audit.parquet` | published station-hour | The published PM2.5 index next to the index recomputed from hourly data |
 | `coverage.md` | | How much of the table each source fills, the flag counts, the most flagged stations and the audit summary |
@@ -159,9 +167,30 @@ For fires, the FIRMS availability service says which dates each source holds. Ea
 
 OpenAQ does not document whether its hourly values for India follow India hours or UTC hours, which are 30 minutes apart. Each value is placed on its start time plus 30 minutes, rounded down to the hour, so both kinds land on India hours. An hour built from fewer than 75% of its readings is treated as missing.
 
+## The model
+
+`python -m aqindia train` fits the PM2.5 model and writes it to `models/<region>/`, with a report (`report.md`, also shown in the site's About tab) and the scores in `meta.json`.
+
+- **What it learns from:** checked station-days (flagged days left out) and the features of the cell the station sits in: satellite haze, weather, boundary layer height, fires, place, and time of year (as a circle, so late December and early January are close).
+- **Method:** gradient-boosted trees (LightGBM) fitted to log(1 + PM2.5) at the 10th, 50th and 90th percentiles. The estimate is the middle one, a typical value for the cell-day rather than a mean. The range is widened by conformal calibration on held-out errors so that about 80% of readings fall inside it.
+- **Late inputs:** weather arrives about 5 days late and boundary layer height a few weeks late, so three versions are trained: all inputs, no boundary layer height, and satellite haze with no weather. Each cell-day uses the richest version its inputs allow, and the daily job redoes every day as inputs arrive. Before weather arrives, a cell gets an estimate only where the satellite saw haze, because place and season alone say too little about one day. The map and bulletin say which version was used.
+- **Testing:** three tests, each on readings the model never saw and each set against a baseline of distance-weighted readings from other monitors. The baseline draws on every checked reading, as the live site does:
+  - *Next two weeks* (the headline score): trained on data up to a cut-off date and scored on the 14 days after it, at the last three cut-offs. This is what the site does in the first two weeks after training; the report gives the dates this test covers. The baseline gets the other monitors' readings from that same day, so it is hard to beat near monitors; the model's value is mostly where there are none.
+  - *Held-out days:* whole 14-day blocks left out at random, with data from before and after them kept in.
+  - *Held-out areas:* whole 0.5° areas left out, while other areas' readings on the same days stay in. This matches filling in a past day for a place with no monitor.
+  The report also splits the error by days with and without satellite haze, and for rows with no monitor within 100 km. Where the model does not beat the baseline, it says so. The published range uses the widest calibration of the three.
+- **Drift:** the daily job does not retrain, so the tests cover the first two weeks after training. An estimate for a day more than 45 days past the training data, or in a month the model was not trained on (a month counts with 7 or more days of data), is marked "less reliable" on the map and in the bulletin. Retrain each season.
+- **Needs:** at least 300 site-days from 8 sites, over about 70 days or more (a version is saved only if it could be tested on held-out days). A few months of one region is enough to start; months across a whole winter give a better model.
+
+Training writes to a temporary folder and replaces `models/<region>/` only when it has finished, so a failed retrain keeps the previous model.
+
+To put a model on the live site, commit `models/<region>/` to the main branch (about 3 MB gzipped; each retrain adds that much to the history, so retrain when there is a real gain, such as a new season of data). The daily job then adds `pm25_est`, `pm25_lo`, `pm25_hi` and `pm25_model` (3 all inputs, 2 no boundary layer height, 1 satellite haze with no weather) to the store, the map and the bulletins. If the model is removed, or its files cannot be read, the daily job removes the old estimates, and in the second case it reports the failure on the site and as a warning on the run. Without a model the site shows the inputs only.
+
+Limits: the model only knows the places and seasons it was trained on. Monitors in Delhi NCR are mostly urban, so rural estimates carry more error than the report can show. The ground truth is the official network, so any bias in it, such as missing hours on the worst days, carries into the model.
+
 ## How station readings are checked
 
-Official readings have documented problems: hours missing at the worst times, readings above the instrument limit dropped, water sprayed near monitors. A flag means "look closer", not "this station lies". A flagged day is kept out of training and listed in the report.
+Official readings have documented problems: hours missing at the worst times, readings above the instrument limit dropped, water sprayed near monitors. A flag means "look closer", not "this station lies". A flagged day is kept out of training and listed in `coverage.md`.
 
 | Flag | Rule |
 |---|---|
@@ -170,10 +199,12 @@ Official readings have documented problems: hours missing at the worst times, re
 | `at_ceiling` | An hour parked between 985 and 1000, just under the instrument limit |
 | `low_coverage` | Fewer than 18 valid hours, including days with no data at all |
 | `gaps_when_dirty` | 3 or more missing hours, and stations within 50 km were at least 30% more polluted than usual for those clock hours, compared with the hours this station did report. Needs a period of 7 days or more |
-| `network_gap` | 3 or more hours when this station and at least half of the stations around it were silent together. A data outage looks the same, so read it with `censor_suspect` |
+| `network_gap` | 3 or more hours when this station and at least half of the stations around it were silent together, not counting feed outages (below). A local outage still looks the same, so read it with `censor_suspect` |
 | `censor_suspect` | A gap next to a valid hour of 800 or more, or a reading at the ceiling |
 | `dip_vs_neighbours` | 3 or more hours below half of the neighbours' median while that median is 100 or more |
 | `low_vs_neighbours` | A daily mean under half of the neighbours' median daily mean, on a day when that median is 100 or more |
+
+A **feed outage** is an hour when at least 80% of the region's live stations are silent (needs 5 or more live stations; a station is live if it reported within 72 hours, so stations that have shut down do not count). That is a gap in the data source, such as OpenAQ falling behind, not a station going quiet, so those hours do not count towards `network_gap`. The exception is a silence that starts right after the region's hourly median reached 300 µg/m³ or more: a region-wide cut-off during a smog peak looks the same, so it stays in `network_gap`. Each station-day records its outage hours in `outage_hours` and its network gap hours in `network_gap_hours`.
 
 Neighbours are stations from 0.3 km to 50 km away. A second sensor at the same site does not count as a neighbour, and only one sensor per site goes into training. "Usual for those clock hours" means the neighbours' median at that hour across the whole period, so a normal evening peak does not look suspicious.
 

@@ -674,18 +674,39 @@ def test_hours_off_the_india_grid_are_not_silently_lost():
         checks.check(hourly, STATIONS, "2025-11-01", "2025-11-01")
 
 
+REGION = pd.DataFrame({
+    "station_id": ["A", "B", "C", "D", "E", "F"],
+    "lat": [28.60, 28.66, 28.55, 28.64, 29.10, 29.05],
+    "lon": [77.20, 77.26, 77.15, 77.12, 77.90, 77.95],  # E and F are about 80 km away
+})
+
+
 def test_network_gap_and_censoring():
-    """All stations go silent together after a reading near 900, as when
-    readings over the ceiling are dropped across a network."""
+    """A cluster goes silent together after a reading near 900 while the rest
+    of the region keeps reporting, as when readings over the ceiling are
+    dropped in the worst-hit area."""
     base = _cycle(300)
     base[19] = 900.0
     silent = [v if not 20 <= i <= 23 else np.nan for i, v in enumerate(base)]
-    hourly = hourly_frame({s: wobble(silent, k) for k, s in enumerate(["A", "B", "C", "D"])})
-    st = STATIONS[STATIONS["station_id"].isin(["A", "B", "C", "D"])]
-    d = checks.check(hourly, st, "2025-11-01", "2025-11-01").set_index("station_id")
-    assert d.loc["A", "missing_hours"] == 4
-    assert d["network_gap"].all() and d["censor_suspect"].all()
-    assert not d["usable"].any()
+    calm = _cycle(120)
+    hourly = hourly_frame({**{s: wobble(silent, k) for k, s in enumerate(["A", "B", "C", "D"])},
+                           "E": wobble(calm, 7), "F": wobble(calm, 8)})
+    d = checks.check(hourly, REGION, "2025-11-01", "2025-11-01").set_index("station_id")
+    assert d.loc["A", "missing_hours"] == 4 and d.loc["A", "outage_hours"] == 0
+    assert d.loc[["A", "B", "C", "D"], "network_gap"].all() and d.loc[["A", "B", "C", "D"], "censor_suspect"].all()
+    assert not d.loc[["A", "B", "C", "D"], "usable"].any()
+    assert d.loc[["E", "F"], "usable"].all()
+
+
+def test_region_wide_silence_is_a_feed_outage_not_a_station_fault():
+    """Every station stops for the same 4 ordinary hours: the feed was down.
+    Nobody is flagged, and 20 hours is still enough for a daily mean."""
+    calm = _cycle(150)
+    silent = [v if not 2 <= i <= 5 else np.nan for i, v in enumerate(calm)]
+    hourly = hourly_frame({s: wobble(silent, k) for k, s in enumerate(REGION["station_id"])})
+    d = checks.check(hourly, REGION, "2025-11-01", "2025-11-01").set_index("station_id")
+    assert (d["outage_hours"] == 4).all() and (d["network_gap_hours"] == 0).all()
+    assert d["usable"].all()
 
 
 def test_dip_low_vs_neighbours_and_same_site():
@@ -701,6 +722,27 @@ def test_dip_low_vs_neighbours_and_same_site():
     assert d.loc["A2", "low_vs_neighbours"]
     assert "A2" not in checks.neighbours(STATIONS)["A"]  # 70 m away: same site, not a neighbour
     assert d.loc["B", "usable"] and d.loc["FAR", "usable"]  # FAR has no neighbours: no verdict
+
+
+def test_region_wide_silence_after_severe_hours_stays_visible():
+    """All stations stop together right after hourly readings near 500: that
+    can be a cut-off during a smog peak, so it is not excused as an outage."""
+    peak = [150.0] * 24
+    peak[1] = 520.0
+    silent = [v if not 2 <= i <= 5 else np.nan for i, v in enumerate(peak)]
+    hourly = hourly_frame({s: wobble(silent, k) for k, s in enumerate(REGION["station_id"])})
+    d = checks.check(hourly, REGION, "2025-11-01", "2025-11-01").set_index("station_id")
+    assert (d["outage_hours"] == 0).all()
+    cluster = ["A", "B", "C", "D"]  # E and F, 80 km away, have too few neighbours for this check
+    assert (d.loc[cluster, "network_gap_hours"] == 4).all() and d.loc[cluster, "network_gap"].all()
+
+
+def test_stations_that_shut_down_do_not_count_towards_an_outage():
+    frame = checks.feed_outage(pd.DataFrame(
+        {"A": [100.0] * 4 + [np.nan] * 200, "B": [100.0] * 204, "C": [100.0] * 204,
+         "D": [100.0] * 204, "E": [100.0] * 204, "F": [100.0] * 100 + [np.nan] * 4 + [100.0] * 100},
+        index=pd.date_range("2025-11-01", periods=204, freq="h")))
+    assert not frame.any()  # A long dead and F briefly silent: 2 of 5 live, not an outage
 
 
 # ================================================================ join

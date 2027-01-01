@@ -9,6 +9,7 @@ DATA_DIR = Path(os.environ.get("AQ_DATA_DIR", "data"))
 # Small processed tables kept in the repo by the daily job, and the website.
 STORE_DIR = Path(os.environ.get("AQ_STORE_DIR", "store"))
 SITE_DIR = Path(os.environ.get("AQ_SITE_DIR", "site"))
+MODEL_DIR = Path(os.environ.get("AQ_MODEL_DIR", "models"))
 
 # India Standard Time is UTC+05:30 all year (no daylight saving).
 IST_OFFSET = "5h30min"
@@ -85,6 +86,13 @@ GAP_RATIO_FLAG = 1.3  # neighbours this much dirtier (than usual) while silent
 MIN_GAP_HOURS = 3
 NETWORK_GAP_SHARE = 0.5  # half the stations nearby silent in the same hour
 MIN_NETWORK_STATIONS = 3
+# When most of the whole region is silent in the same hour, the data feed was
+# down (CPCB or OpenAQ); readings over the instrument limit only silence the
+# worst-hit stations, never most of a region at once.
+OUTAGE_SHARE = 0.8  # share of live stations silent in an hour for a feed outage
+MIN_OUTAGE_STATIONS = 5
+OUTAGE_LIVE_HOURS = 72  # a station counts as live if it reported within this many hours
+OUTAGE_HIGH_PM = 300.0  # no outage if the region's last hourly median before the gap was this high
 DROP_RATIO_FLAG = 0.5  # station below half of its neighbours' median
 DROP_NEIGHBOUR_MIN = 100.0  # only check drops on clearly polluted days
 DIP_HOURS_FLAG = 3  # hours below half the neighbours in one day

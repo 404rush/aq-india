@@ -126,3 +126,5 @@ tr:hover td { background: var(--page); }
   #map { flex: none; height: 62vh; min-height: 360px; order: -1; }
   .controls { width: 100%; }
 }
+.small { font-size: 0.85em; }
+.warn { font-weight: 600; }

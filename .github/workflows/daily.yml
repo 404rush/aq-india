@@ -49,11 +49,11 @@ jobs:
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - name: Restore the store and bulletins
-        run: .github/scripts/data-branch.sh restore
+        run: bash .github/scripts/data-branch.sh restore
 
       - name: Get recent months of the hourly CPCB archive
         continue-on-error: true # without it only the published AQI check is skipped
-        run: .github/scripts/archive-open.sh read cpcb-archive
+        run: bash .github/scripts/archive-open.sh read cpcb-archive
 
       - uses: actions/setup-python@v7
         with:
@@ -84,7 +84,7 @@ jobs:
 
       - name: Save the store and bulletins
         if: ${{ hashFiles('store/**/state.json') != '' }}
-        run: .github/scripts/data-branch.sh save
+        run: bash .github/scripts/data-branch.sh save
 
       - name: Report a failed update
         if: ${{ steps.run.outcome == 'failure' }}

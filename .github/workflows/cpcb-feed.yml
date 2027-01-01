@@ -36,7 +36,7 @@ jobs:
         run: |
           git config --global user.name "github-actions[bot]"
           git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          .github/scripts/archive-open.sh write archive
+          bash .github/scripts/archive-open.sh write archive
 
       - name: Save one snapshot
         env:
@@ -44,4 +44,4 @@ jobs:
         run: python -m aqindia cpcb-snapshot --archive archive/cpcb_live --pollutants PM2.5 --one-file
 
       - name: Commit and push it
-        run: .github/scripts/archive-push.sh archive
+        run: bash .github/scripts/archive-push.sh archive

@@ -2,6 +2,11 @@
 
 All notable changes to this project are listed here, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow the commit titles (`v0.3.0` and so on). Entries up to 0.3.0 were written after the fact from the commits.
 
+## [0.3.2] - 2027-01-02
+
+### Added
+- **Key check** (`python -m aqindia check-keys`, and the "Check API keys" workflow, run by hand from the Actions tab): one small request to OpenAQ, FIRMS, NASA Earthdata and data.gov.in, with the result for each key in a table on the run's summary page. A refused key, or a missing one that the daily job needs, fails the run. A service that does not answer only gives a warning. Key values are never printed.
+
 ## [0.3.1] - 2027-01-02
 
 ### Added

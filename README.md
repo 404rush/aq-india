@@ -52,8 +52,26 @@ Which secrets each workflow uses:
 |---|---|
 | Daily update (`daily.yml`) | `OPENAQ_API_KEY`, `FIRMS_MAP_KEY`, `EARTHDATA_USERNAME`, `EARTHDATA_PASSWORD` |
 | Save CPCB feed (`cpcb-feed.yml`) | `DATA_GOV_IN_API_KEY` |
+| Check API keys (`check-keys.yml`) | All five |
 
 If a key is missing or refused, the daily job still updates the other sources and names the failed one on the site and in the bulletin.
+
+#### Checking the keys
+
+After adding or renewing a key, run **Actions > Check API keys > Run workflow**. It sends one small request to each service and shows a table on the run's summary page. Key values are never printed.
+
+| Result | Meaning |
+|---|---|
+| ok | The service accepted the key |
+| refused | The service answered and rejected the key. The run fails |
+| missing | The secret is not set. The run fails, unless it is the optional `DATA_GOV_IN_API_KEY` |
+| no answer | The service was down or slow, so the key was not tested. Run the check again later |
+
+On your own computer, the same check reads the keys from `.env`:
+
+```bash
+python -m aqindia check-keys
+```
 
 ## Run
 

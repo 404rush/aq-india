@@ -167,6 +167,27 @@ def run_train(args) -> int:
     return 0
 
 
+def run_check_keys(args) -> int:
+    from . import keycheck
+
+    results = keycheck.run()
+    text = keycheck.table(results)
+    print(text)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a") as fh:
+            fh.write("## API keys\n\n" + text + "\n\n" + "❌ refused: the service rejected the key. "
+                     "⬜ missing: not set as a repo secret. ⚠️ no answer: the service was down or slow, "
+                     "so the key was not tested; run this again later.\n")
+    if os.environ.get("GITHUB_ACTIONS"):
+        for r in results:
+            if r.failed:
+                print(f"::error title={r.name} {r.status}::{r.detail}")
+            elif r.status != keycheck.OK:
+                print(f"::warning title={r.name} {r.status}::{r.detail}")
+    return 1 if any(r.failed for r in results) else 0
+
+
 def run_publish(args) -> int:
     grid = Grid(*config.REGIONS[args.region], step=config.GRID_STEP_DEG)
     store = daily.Store(config.STORE_DIR, args.region, grid)
@@ -236,6 +257,9 @@ def main(argv: list[str] | None = None) -> int:
     t.add_argument("--no-store", action="store_true", help="do not add the daily job's store")
     t.add_argument("--out", default=str(config.MODEL_DIR), help="folder for the models (default models)")
     t.set_defaults(func=run_train)
+
+    k = sub.add_parser("check-keys", help="check that every API key works, with one small request each")
+    k.set_defaults(func=run_check_keys)
 
     pb = sub.add_parser("publish", help="rebuild the website data from the store")
     pb.add_argument("--region", default="delhi_ncr", choices=sorted(config.REGIONS))

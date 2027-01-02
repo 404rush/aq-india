@@ -2,6 +2,15 @@
 
 All notable changes to this project are listed here, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow the commit titles (`v0.3.0` and so on). Entries up to 0.3.0 were written after the fact from the commits.
 
+## [0.4.1] - 2027-01-02
+
+### Added
+- `ROADMAP.md`: 25 planned items, each with the reason for it and how to tell whether it worked. They are in stages: dependable data, measuring the model, the model's known weak spots, a more useful site, and research. Items that need the most work or are least certain come last, and a "Parked" section explains what is not planned and why.
+
+### Changed
+- `pyproject.toml` version set to 0.4.1. It had stayed at 0.3.2 in the 0.4.0 release.
+- README links to the roadmap.
+
 ## [0.4.0] - 2027-01-02
 
 ### Added

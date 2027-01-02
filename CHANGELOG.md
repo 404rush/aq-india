@@ -6,10 +6,16 @@ All notable changes to this project are listed here, newest first. The format fo
 
 ### Added
 - **First trained model for Delhi NCR** (`models/delhi_ncr/`). The site now shows estimated PM2.5 for every cell, with a likely range, and the live record starts scoring first-published estimates from the next daily run.
-  - Trained on [ROWS] checked station-days from [SITES] sites, [DATA_FROM] to [DATA_TO].
-  - Variants saved: [full, no_blh, no_weather].
-  - Next two weeks test (model with same-day monitors): mean error [MAE] µg/m³, [COVERAGE]% of readings inside the range. Baseline: [BASELINE_MAE] µg/m³. [Verdict line from report.md, e.g. "No clear difference", "Beats the baseline" or "Does not beat the baseline"].
+  - Trained on 18,449 checked station-days from 65 sites, 2025-10-01 to 2026-12-31. Every month of the year is covered.
+  - Variants saved: full, no_blh and no_weather. All three use a monitor shift with a 25 km reach and a shrink of 0.25.
+  - Next two weeks test (all inputs, model with same-day monitors, cut-offs from 2026-10-21 to 2026-12-01): mean error 27.7 µg/m³, with 80% of readings inside the range. The baseline's mean error was 27.9 µg/m³, so there is no clear difference (90% interval -0.9 to 0.3).
+  - Without weather or boundary layer height, the model with monitors beats the baseline in the next two weeks test: 24.9 against 26.4 µg/m³ with no boundary layer height, and 25.8 against 26.9 with no weather.
+  - Held-out days test (all inputs): mean error 16.4 µg/m³ against the baseline's 18.3, a clear win (90% interval -2.3 to -1.6).
   - Full scores are in `models/delhi_ncr/report.md` and in the site's About tab.
+
+### Notes
+- Same-day monitors do most of the work on new days. In the next two weeks test, the model alone had a mean error of 55.7 µg/m³ and read 20.7 µg/m³ too high on average. With the monitor shift, the mean error fell to 27.7.
+- In areas with no monitor (held-out areas test), the estimates read about 12 µg/m³ too low on average, and the range held 86% of readings instead of 80%.
 
 ## [0.3.2] - 2027-01-02
 

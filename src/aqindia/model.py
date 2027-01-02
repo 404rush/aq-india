@@ -83,7 +83,7 @@ N_ROUNDS = 400
 
 # ---------------------------------------------------------------- data
 
-NOT_FEATURES = ("pm25_obs", "n_stations", "n_usable", "pm25_est", "pm25_lo", "pm25_hi", "pm25_model")
+NOT_FEATURES = ("pm25_obs", "n_stations", "n_usable")  # and every pm25_* estimate column
 
 
 def add_season(df: pd.DataFrame) -> pd.DataFrame:
@@ -110,7 +110,7 @@ def training_from_store(store) -> pd.DataFrame:
     sd = join.station_cells(join.drop_duplicate_sites(store.stations), store.grid)
     sd = sd[sd["usable"].astype(bool)].assign(date=lambda d: pd.to_datetime(d["date"]))
     cells = place_time(store.cells, store.grid)
-    feats = [c for c in cells.columns if c not in NOT_FEATURES]
+    feats = [c for c in cells.columns if c not in NOT_FEATURES and not c.startswith("pm25_")]
     return sd[["site_id", "station_id", "date", "cell_id", "pm25"]].merge(cells[feats], on=["cell_id", "date"], how="left")
 
 
@@ -201,10 +201,12 @@ def conformal_margin(y: np.ndarray, lo: np.ndarray, hi: np.ndarray, coverage: fl
     return max(0.0, float(np.quantile(scores, level, method="higher")))
 
 
-def idw(train: pd.DataFrame, test: pd.DataFrame, radius_km: float = IDW_RADIUS_KM) -> np.ndarray:
+def idw(train: pd.DataFrame, test: pd.DataFrame, radius_km: float = IDW_RADIUS_KM,
+        exclude: str = "site_id") -> np.ndarray:
     """Baseline: each test row from the same day's readings at other sites
-    within radius_km, weighted by 1 / distance squared. A row's own site is
-    never used, so `train` may be the test rows themselves."""
+    within radius_km, weighted by 1 / distance squared. A reading with the
+    same `exclude` value as the row (its own site, or every monitor in its
+    own cell) is never used, so `train` may be the test rows themselves."""
     out = np.full(len(test), np.nan)
     tr_by_day = {d: g for d, g in train.groupby("date")}
     pos = {idx: i for i, idx in enumerate(test.index)}
@@ -215,8 +217,9 @@ def idw(train: pd.DataFrame, test: pd.DataFrame, radius_km: float = IDW_RADIUS_K
         dist = haversine_km(g["lat"].to_numpy()[:, None], g["lon"].to_numpy()[:, None],
                             tr["lat"].to_numpy()[None, :], tr["lon"].to_numpy()[None, :])
         w = np.where(dist <= radius_km, 1.0 / np.maximum(dist, 0.5) ** 2, 0.0)
-        if "site_id" in g and "site_id" in tr:
-            w[g["site_id"].to_numpy()[:, None] == tr["site_id"].to_numpy()[None, :]] = 0.0
+        key = exclude if exclude in g and exclude in tr else "site_id"  # never exclude nothing
+        if key in g and key in tr:
+            w[g[key].to_numpy()[:, None] == tr[key].to_numpy()[None, :]] = 0.0
         s = w.sum(axis=1)
         val = np.where(s > 0, (w * tr["pm25"].to_numpy()[None, :]).sum(axis=1) / np.where(s > 0, s, 1), np.nan)
         for idx, v in zip(g.index, val):
@@ -263,8 +266,11 @@ MIN_TRAIN_DAYS = 28
 
 
 def add_blocks(df: pd.DataFrame) -> pd.DataFrame:
+    """Day blocks, 0.5 degree areas, and a key for the 0.1 degree cell (rows
+    carry the cell centre), so a test can leave out every monitor in a cell."""
     first = df["date"].min()
     return df.assign(
+        cell_key=df["lat"].round(4).astype(str) + "," + df["lon"].round(4).astype(str),
         block_days=((df["date"] - first).dt.days // BLOCK_DAYS).astype(str),
         block_area=(np.floor(df["lat"] / BLOCK_DEG).astype(int).astype(str) + "_"
                     + np.floor(df["lon"] / BLOCK_DEG).astype(int).astype(str)))
@@ -291,54 +297,222 @@ def _splits(data: pd.DataFrame, scheme: str) -> list[tuple[np.ndarray, np.ndarra
     return [(fold != k, fold == k) for k in range(N_FOLDS)]
 
 
-def cross_validate(data: pd.DataFrame, features: list[str], scheme: str, pool: pd.DataFrame | None = None) -> dict:
-    """Held-out predictions (log space) and scores for one scheme. Each split's
-    range is widened with a margin learned from the other splits only, so the
-    reported share inside the range is honest. The baseline draws on `pool`,
-    every checked reading (not only rows with this variant's inputs), as the
-    live site would."""
+# ---------------------------------------------------------------- same-day monitors
+#
+# The model alone never sees the day's monitor readings. Where monitors are
+# near, their readings are a strong guide, so the estimate is shifted by the
+# model's errors at those monitors that day (log space), weighted by
+# exp(-distance / length) and shrunk towards no shift when the monitors are
+# few or far: shift = sum(w * error) / (sum(w) + shrink).
+
+CORR_COMBOS = [(length, shrink) for length in (10.0, 25.0, 50.0) for shrink in (0.25, 1.0)]
+# Cell centres are about 9.5 to 11 km apart, and diagonal neighbours 15 km, so
+# the bins are: a monitor in the same cell, one in a touching cell, further.
+DIST_BINS_KM = (1.0, 16.0)
+DIST_LABELS = ("a monitor in the same cell", "nearest monitor in a touching cell",
+               "nearest monitor further away, or none within reach")
+REACH_CUTOFF = 3.0  # monitors beyond 3 reach lengths are not used at all
+MIN_BIN_ROWS = 30
+N_BOOT = 1000
+
+
+def monitor_shift(targets: pd.DataFrame, sources: pd.DataFrame, combos: list[tuple[float, float]],
+                  exclude: str | None = None) -> tuple[dict, np.ndarray]:
+    """Shift (log space) for each target row, for each (length_km, shrink).
+
+    targets: date, lat, lon (and the `exclude` column); sources: the same plus
+    resid, the model's log error at that monitor. A source with the same
+    `exclude` value as the target (its own site, or its own cell) is not used.
+    Monitors further than REACH_CUTOFF reach lengths are not used. Also
+    returns the distance to the nearest source within reach (NaN if none)."""
+    t = targets.reset_index(drop=True)
+    shifts = {c: np.zeros(len(t)) for c in combos}
+    near = np.full(len(t), np.nan)
+    by_day = {d: g for d, g in sources.groupby("date")} if len(sources) else {}
+    for d, g in t.groupby("date"):
+        src = by_day.get(d)
+        if src is None:
+            continue
+        dist = haversine_km(g["lat"].to_numpy(float)[:, None], g["lon"].to_numpy(float)[:, None],
+                            src["lat"].to_numpy(float)[None, :], src["lon"].to_numpy(float)[None, :])
+        if exclude:
+            dist = np.where(g[exclude].to_numpy()[:, None] == src[exclude].to_numpy()[None, :], np.inf, dist)
+        idx = g.index.to_numpy()
+        r = src["resid"].to_numpy(float)[None, :]
+        reach = max(length for length, _ in combos) * REACH_CUTOFF
+        nearest = np.where(dist <= reach, dist, np.inf).min(axis=1)
+        near[idx] = np.where(np.isfinite(nearest), nearest, np.nan)
+        for length, shrink in combos:
+            w = np.where(dist <= length * REACH_CUTOFF, np.exp(-dist / length), 0.0)
+            shifts[(length, shrink)][idx] = (w * r).sum(axis=1) / (w.sum(axis=1) + shrink)
+    return shifts, near
+
+
+def dist_bin(near: np.ndarray) -> np.ndarray:
+    near = np.where(np.isfinite(near), near, np.inf)
+    return np.digitize(near, DIST_BINS_KM)  # 0 near, 1 middle, 2 far or none
+
+
+def week_bootstrap(dates: pd.Series, err_a: np.ndarray, err_b: np.ndarray, seed: int = 7) -> dict | None:
+    """Mean |a| minus mean |b|, with a 90 % interval from resampling whole
+    weeks (rows on the same day or week are not independent)."""
+    ok = np.isfinite(err_a) & np.isfinite(err_b)
+    if ok.sum() == 0:
+        return None
+    d = pd.to_datetime(pd.Series(dates).to_numpy()[ok])
+    wk = ((d - d.min()).days // 7).to_numpy()
+    uniq, inv = np.unique(wk, return_inverse=True)
+    if len(uniq) < 4:
+        return None
+    a, b = np.abs(err_a[ok]), np.abs(err_b[ok])
+    sa, sb = np.bincount(inv, a), np.bincount(inv, b)
+    n = np.bincount(inv).astype(float)
+    pick = np.random.default_rng(seed).integers(0, len(uniq), (N_BOOT, len(uniq)))
+    diff = (sa[pick].sum(1) - sb[pick].sum(1)) / n[pick].sum(1)
+    lo, hi = np.quantile(diff, [0.05, 0.95])
+    return {"mae_diff": round(float(a.mean() - b.mean()), 1), "ci90": [round(float(lo), 1), round(float(hi), 1)],
+            "weeks": int(len(uniq))}
+
+
+def verdict(boot: dict | None, a: str, b: str) -> str:
+    if not boot:
+        return f"Too few weeks to say whether {a} beats {b}."
+    lo, hi = boot["ci90"]
+    gap = f"mean error {abs(boot['mae_diff'])} µg/m³ {'lower' if boot['mae_diff'] < 0 else 'higher'}; " \
+          f"90% interval from resampling whole weeks: {lo} to {hi}"
+    if hi < 0:
+        return f"{a.capitalize()} beats {b} ({gap})."
+    if lo > 0:
+        return f"{a.capitalize()} does **not** beat {b} ({gap})."
+    return f"No clear difference between {a} and {b} ({gap})."
+
+
+# ---------------------------------------------------------------- testing
+
+def cross_validate_raw(data: pd.DataFrame, features: list[str], scheme: str,
+                       pool: pd.DataFrame | None = None) -> dict | str:
+    """Held-out predictions (log space) for one scheme, with the baseline and
+    the same-day monitor shifts for every candidate setting. Returns why the
+    scheme cannot run, as a string, if it cannot.
+
+    Monitor errors used for the shift: on held-out days (and the next two
+    weeks), the other test sites' held-out errors that day, as on a new day
+    live; on held-out areas, the fitted errors at monitors in the areas kept
+    in, as for a past day inside the training period."""
     pool = data if pool is None else pool
     splits = _splits(data, scheme)
     if isinstance(splits, str):
-        return {"skipped": splits}
+        return splits
+    data = data.reset_index(drop=True)
     y = np.log1p(data["pm25"].to_numpy())
     oof = np.full((len(data), 3), np.nan)
     base = np.full(len(data), np.nan)
     which = np.full(len(data), -1)
+    shifts = {c: np.zeros(len(data)) for c in CORR_COMBOS}
+    near = np.full(len(data), np.nan)
+    # Every test leaves out all monitors in the test row's own cell, for the
+    # baseline and for the shift alike: the score is "as for a cell with no
+    # monitor", which is what the site is for and what the live record scores.
+    cols = ["date", "lat", "lon", "site_id", "cell_key"]
     for k, (tr, te) in enumerate(splits):
-        oof[te] = predict_log(fit(matrix(data[tr], features), y[tr]), matrix(data[te], features))
+        models = fit(matrix(data[tr], features), y[tr])
+        oof[te] = predict_log(models, matrix(data[te], features))
         which[te] = k
         test = data[te]
-        if scheme == "areas":  # readings from the areas that were kept in
+        if scheme == "areas":
             src = pool[~pool["block_area"].isin(set(test["block_area"]))]
-        else:  # held-out days: the live site has that day's readings from other monitors
+            mon = data[tr][cols].assign(resid=y[tr] - predict_log(models, matrix(data[tr], features))[:, 1])
+        else:
             src = pool[pool["date"].isin(set(test["date"]))]
-        base[te] = idw(src, test)
+            mon = test[cols].assign(resid=y[te] - oof[te, 1])
+        base[te] = idw(src, test, exclude="cell_key")
+        sh, nr = monitor_shift(test[cols], mon, CORR_COMBOS, exclude="cell_key")
+        for c in CORR_COMBOS:
+            shifts[c][te] = sh[c]
+        near[te] = nr
     done = which >= 0
-    lo, hi = oof[:, 0].copy(), oof[:, 2].copy()
-    for k in range(len(splits)):
-        other = done & (which != k)
-        m = conformal_margin(y[other], oof[other, 0], oof[other, 2]) if other.any() else 0.0
-        lo[which == k] -= m
-        hi[which == k] += m
     d = data[done]
-    span = {"test_days": int(d["date"].nunique()),
+    return {"n_splits": len(splits), "which": which[done], "y": y[done], "oof": oof[done], "base": base[done],
+            "shifts": {c: v[done] for c, v in shifts.items()}, "near": near[done],
+            "obs": d["pm25"].to_numpy(), "dates": d["date"].reset_index(drop=True),
+            "has_aod": d["aod"].notna().to_numpy() if "aod" in d else np.zeros(len(d), bool),
+            "test_days": int(d["date"].nunique()),
             "test_from": f"{d['date'].min():%Y-%m-%d}", "test_to": f"{d['date'].max():%Y-%m-%d}"}
-    obs, y, oof = d["pm25"].to_numpy(), y[done], oof[done]
-    base, lo, hi = base[done], lo[done], hi[done]
-    pred, plo, phi = np.expm1(oof[:, 1]), np.expm1(lo).clip(0), np.expm1(hi)
+
+
+def best_combo(raw: dict) -> tuple[float, float]:
+    """The shift setting with the lowest held-out mean error."""
+    def mae(c):
+        return float(np.abs(np.expm1(raw["oof"][:, 1] + raw["shifts"][c]) - raw["obs"]).mean())
+    return min(CORR_COMBOS, key=mae)
+
+
+def _bin_margins(y, lo, hi, bins, rows) -> list[float]:
+    """A margin per distance bin. A bin with too few rows takes the margin of
+    the next bin out (wider, so on the safe side), or the overall one. The
+    tests leave out each row's own cell, so the same-cell bin is always empty
+    there and a cell with its own monitor gets the touching-cell margin."""
+    out = [conformal_margin(y[rows], lo[rows], hi[rows])] * (len(DIST_BINS_KM) + 1)
+    nxt = out[-1]
+    for b in reversed(range(len(DIST_BINS_KM) + 1)):
+        r = rows & (bins == b)
+        out[b] = conformal_margin(y[r], lo[r], hi[r]) if r.sum() >= MIN_BIN_ROWS else nxt
+        nxt = out[b]
+    return out
+
+
+def summarise(raw: dict, combo: tuple[float, float]) -> dict:
+    """Scores for one scheme: the model alone, the model shifted towards the
+    day's monitors, and the baseline. Each split's range is widened with
+    margins learned from the other splits only, so the share inside the
+    range is honest; the shifted model's margins depend on the distance to
+    the nearest monitor."""
+    y, oof, which, obs = raw["y"], raw["oof"], raw["which"], raw["obs"]
+    sh = raw["shifts"][combo]
+    bins = dist_bin(raw["near"])
+    band_lo, band_hi = oof[:, 0] + sh, oof[:, 2] + sh  # never changed below: margins come from these
+    lo_r, hi_r = oof[:, 0].copy(), oof[:, 2].copy()
+    lo_c, hi_c = band_lo.copy(), band_hi.copy()
+    for k in range(raw["n_splits"]):
+        this, other = which == k, which != k
+        if not other.any():
+            continue
+        m = conformal_margin(y[other], oof[other, 0], oof[other, 2])
+        lo_r[this] -= m
+        hi_r[this] += m
+        mb = np.array(_bin_margins(y, band_lo, band_hi, bins, other))[bins[this]]
+        lo_c[this] -= mb
+        hi_c[this] += mb
+    raw_pred = np.expm1(oof[:, 1])
+    pred = np.expm1(oof[:, 1] + sh)
+    plo, phi = np.expm1(lo_c).clip(0), np.expm1(hi_c)
+    base = raw["base"]
     both = np.isfinite(base)
-    has_aod = d["aod"].notna().to_numpy() if "aod" in d else np.zeros(len(d), bool)
-    return {
-        "rows": int(len(d)), **span,
+    aod = raw["has_aod"]
+    out = {
+        "rows": int(len(y)), "test_days": raw["test_days"], "test_from": raw["test_from"], "test_to": raw["test_to"],
         "model": metrics(obs, pred, plo, phi),
+        "model_alone": metrics(obs, raw_pred, np.expm1(lo_r).clip(0), np.expm1(hi_r)),
         "model_where_baseline_exists": metrics(obs[both], pred[both]),
         "baseline_idw": metrics(obs[both], base[both]),
-        "model_where_no_monitor_within_100km": metrics(obs[~both], pred[~both]),
-        "model_with_satellite_haze": metrics(obs[has_aod], pred[has_aod]),
-        "model_without_satellite_haze": metrics(obs[~has_aod], pred[~has_aod]),
-        "_oof": (y, oof),
+        "model_with_satellite_haze": metrics(obs[aod], pred[aod], plo[aod], phi[aod]),
+        "model_without_satellite_haze": metrics(obs[~aod], pred[~aod], plo[~aod], phi[~aod]),
+        "by_distance": [metrics(obs[bins == b], pred[bins == b], plo[bins == b], phi[bins == b])
+                        for b in range(len(DIST_BINS_KM) + 1)],
+        "vs_baseline": week_bootstrap(raw["dates"][both], pred[both] - obs[both], base[both] - obs[both]),
+        "vs_model_alone": week_bootstrap(raw["dates"], pred - obs, raw_pred - obs),
+        "_margin_alone": conformal_margin(y, oof[:, 0], oof[:, 2]),
+        "_margins": _bin_margins(y, band_lo, band_hi, bins, np.ones(len(y), bool)),
     }
+    return out
+
+
+def cross_validate(data: pd.DataFrame, features: list[str], scheme: str, pool: pd.DataFrame | None = None,
+                   combo: tuple[float, float] | None = None) -> dict:
+    raw = cross_validate_raw(data, features, scheme, pool)
+    if isinstance(raw, str):
+        return {"skipped": raw}
+    return summarise(raw, combo or best_combo(raw))
 
 
 def train(df: pd.DataFrame, out_dir: Path, region: str) -> dict:
@@ -356,6 +530,7 @@ def train(df: pd.DataFrame, out_dir: Path, region: str) -> dict:
         "quantiles": list(QUANTILES), "coverage_target": COVERAGE,
         # A month counts as trained only with a week or more of days in it.
         "months": sorted(int(m) for m, n in df.groupby(df["date"].dt.month)["date"].nunique().items() if n >= 7),
+        "distance_bins_km": list(DIST_BINS_KM),
         "variants": {},
     }
     final = Path(out_dir) / region
@@ -368,19 +543,29 @@ def train(df: pd.DataFrame, out_dir: Path, region: str) -> dict:
             log.warning("variant %s: not enough rows (%d), skipped", name, len(data))
             continue
         log.info("variant %s: %d rows, cross-validating", name, len(data))
-        cv = {scheme: cross_validate(data, features, scheme, pool=df) for scheme in SCHEMES}
-        margins = [conformal_margin(*(lambda y, o: (y, o[:, 0], o[:, 2]))(*c.pop("_oof")))
-                   for c in cv.values() if "_oof" in c]
-        if "skipped" in cv["days"]:
+        raws = {scheme: cross_validate_raw(data, features, scheme, pool=df) for scheme in SCHEMES}
+        if isinstance(raws["days"], str):
             # Without a test on days the model never saw, its range would be
             # calibrated only on same-day information: too narrow for new days.
-            log.warning("variant %s: %s; not saved", name, cv["days"]["skipped"])
+            log.warning("variant %s: %s; not saved", name, raws["days"])
             continue
+        # The shift setting is chosen on held-out days; the other tests then
+        # score that one setting.
+        combo = best_combo(raws["days"])
+        cv = {s: summarise(r, combo) if isinstance(r, dict) else {"skipped": r} for s, r in raws.items()}
+        ran = [c for c in cv.values() if "skipped" not in c]
+        margins = [max(c["_margins"][b] for c in ran) for b in range(len(DIST_BINS_KM) + 1)]
+        margin_alone = max(c["_margin_alone"] for c in ran)
+        for c in ran:
+            c.pop("_margins")
+            c.pop("_margin_alone")
         for q, m in fit(matrix(data, features), np.log1p(data["pm25"].to_numpy())).items():
             with gzip.open(work / f"{name}_q{int(q * 100):02d}.txt.gz", "wt") as fh:  # about a tenth of the size
                 fh.write(m.model_to_string())
         meta["variants"][name] = {"level": level, "features": features, "rows": int(len(data)),
-                                  "conformal_margin_log": round(max(margins), 4), "cv": cv}
+                                  "monitor_shift": {"length_km": combo[0], "shrink": combo[1]},
+                                  "margins_log": [round(m, 4) for m in margins],
+                                  "conformal_margin_log": round(margin_alone, 4), "cv": cv}
     if not meta["variants"]:
         shutil.rmtree(work, ignore_errors=True)
         raise SystemExit("No variant had enough data to train and test on held-out days (about 70 days or more "
@@ -400,6 +585,13 @@ VARIANT_LABELS = {"full": "all inputs", "no_blh": "no boundary layer height yet"
                   "no_weather": "satellite haze, no weather yet"}
 
 
+def _row(label: str, m: dict) -> str | None:
+    if not m or not m.get("n"):
+        return None
+    cov = f"{100 * m['coverage']:.0f}%" if "coverage" in m else ""
+    return f"| {label} | {m['n']} | {m['mae']} | {m['rmse']} | {m['r2']} | {m['bias']} | {cov} | {m.get('mean_width', '')} |"
+
+
 def report(meta: dict) -> str:
     lines = [f"# Model report: {meta['region']}", "",
              f"Trained {meta['trained_utc']} on {meta['rows']} site-days from {meta['sites']} sites, "
@@ -409,12 +601,21 @@ def report(meta: dict) -> str:
         lines.append(f"- **{label}:** {how}.")
     lines += ["",
               "Read **Next two weeks** as the score for the site's new days. The estimate drifts as days move "
-              "further past the training data, so retrain each season. "
-              "The estimate is the model's middle (median) value. The range is its 10th to 90th percentile, "
-              "widened so that about 80 % of held-out readings fall inside; the site uses the widest "
-              "calibration of the three tests. The model only knows the places and seasons it was trained on.", ""]
+              "further past the training data, so retrain each season.", "",
+              "**Model alone** uses satellite haze, weather, fires, place and season. The site shows "
+              "**model + same-day monitors**: the model shifted by its own errors at that day's monitors, "
+              "more where they are near, not at all where none is within reach. The tests leave out every "
+              "monitor in the scored row's own cell, for the shift and for the baseline, so they score "
+              "cells without a monitor. They also assume every other monitor's reading for the day is in; "
+              "the first estimate the site publishes often has only some of them, so judge that case by the "
+              "live record on the site. The estimate is the middle (median) value. The range is the 10th to 90th "
+              "percentile, widened so that about 80 % of held-out readings fall inside it, and it is narrower "
+              "near monitors; the site uses the widest calibration of the three tests.", ""]
     for name, v in meta["variants"].items():
-        lines += [f"## Variant `{name}`: {VARIANT_LABELS[name]} ({v['rows']} site-days)", ""]
+        ms = v.get("monitor_shift", {})
+        lines += [f"## Variant `{name}`: {VARIANT_LABELS[name]} ({v['rows']} site-days)", "",
+                  f"Monitor shift: reach {ms.get('length_km')} km, shrink {ms.get('shrink')} "
+                  "(chosen on held-out days).", ""]
         for scheme, (label, _, _) in SCHEMES.items():
             c = v["cv"][scheme]
             if "skipped" in c:
@@ -425,24 +626,15 @@ def report(meta: dict) -> str:
                       "share weather, so a short test span leaves a few points of noise in these numbers.", "",
                       "| Test | Rows | MAE | RMSE | R² | Bias | In range | Range width |",
                       "|---|---|---|---|---|---|---|---|"]
-            for row_label, key in [("Model, all rows", "model"),
-                                   ("Model, rows the baseline can do", "model_where_baseline_exists"),
-                                   ("Baseline (distance weighting)", "baseline_idw"),
-                                   ("Model, no monitor within 100 km", "model_where_no_monitor_within_100km"),
-                                   ("Model, days with satellite haze", "model_with_satellite_haze"),
-                                   ("Model, days without satellite haze", "model_without_satellite_haze")]:
-                m = c.get(key, {})
-                if not m.get("n"):
-                    continue
-                cov = f"{100 * m['coverage']:.0f}%" if "coverage" in m else ""
-                lines.append(f"| {row_label} | {m['n']} | {m['mae']} | {m['rmse']} | {m['r2']} | {m['bias']} | "
-                             f"{cov} | {m.get('mean_width', '')} |")
-            mb, b = c.get("model_where_baseline_exists", {}), c.get("baseline_idw", {})
-            if mb.get("n") and b.get("n"):
-                lines += ["", "The model beats the baseline here." if mb["mae"] < b["mae"] else
-                          "The model does **not** beat the baseline here: where monitors are near, their "
-                          "readings are the better guide."]
-            lines.append("")
+            rows = [("Model + same-day monitors", c["model"]), ("Model alone", c.get("model_alone")),
+                    ("Model + monitors, rows the baseline can do", c["model_where_baseline_exists"]),
+                    ("Baseline (distance weighting)", c["baseline_idw"])]
+            rows += [(f"Model + monitors, {lab}", m) for lab, m in zip(DIST_LABELS, c.get("by_distance", []))]
+            rows += [("Model + monitors, days with satellite haze", c["model_with_satellite_haze"]),
+                     ("Model + monitors, days without satellite haze", c["model_without_satellite_haze"])]
+            lines += [r for r in (_row(a, b) for a, b in rows) if r]
+            lines += ["", verdict(c.get("vs_baseline"), "the model with monitors", "the baseline"),
+                      verdict(c.get("vs_model_alone"), "adding the monitors", "the model alone"), ""]
     return "\n".join(lines)
 
 
@@ -463,13 +655,31 @@ def load(model_dir: Path, region: str):
     return meta, models
 
 
-def predict_cells(cells: pd.DataFrame, loaded) -> pd.DataFrame:
-    """Estimate, range and variant level for every cell-day the inputs allow."""
+ESTIMATE_COLS = ["pm25_est", "pm25_lo", "pm25_hi", "pm25_model", "pm25_alone", "pm25_near_km",
+                 "pm25_check", "pm25_check_lo", "pm25_check_hi"]
+
+
+def _range(mid, lo, hi, shift, near, margins):
+    m = np.asarray(margins, float)[dist_bin(near)]
+    est = np.expm1(mid + shift)
+    return est, np.minimum(np.expm1(lo + shift - m), est).clip(0), np.maximum(np.expm1(hi + shift + m), est)
+
+
+def predict_cells(cells: pd.DataFrame, loaded, monitors: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Estimate, range and variant for every cell-day the inputs allow.
+
+    cells: cell_id, date, lat, lon and the features. monitors: usable
+    station-days (date, cell_id, lat, lon of the cell centre, pm25), or None.
+    pm25_est is shifted towards that day's monitors; pm25_alone is the model
+    without them; pm25_check is shifted using only monitors in other cells,
+    so it can be scored against the cell's own monitor."""
     meta, models = loaded
     cells = cells.reset_index(drop=True)
     out = pd.DataFrame({"cell_id": cells["cell_id"], "date": pd.to_datetime(cells["date"])})
-    for c in ("pm25_est", "pm25_lo", "pm25_hi", "pm25_model"):
+    for c in ESTIMATE_COLS:
         out[c] = np.nan
+    logq = np.full((len(cells), 3), np.nan)
+    variant = np.full(len(cells), None, dtype=object)
     done = pd.Series(False, index=cells.index)
     for name, (level, features) in sorted(VARIANTS.items(), key=lambda kv: -kv[1][0]):
         if name not in models:
@@ -477,12 +687,36 @@ def predict_cells(cells: pd.DataFrame, loaded) -> pd.DataFrame:
         rows = usable_for(cells, name) & ~done
         if not rows.any():
             continue
-        pl = predict_log(models[name], matrix(cells[rows], features))
-        m = meta["variants"][name]["conformal_margin_log"]
-        m = max(0.0, m)
-        out.loc[rows, "pm25_est"] = np.expm1(pl[:, 1])
-        out.loc[rows, "pm25_lo"] = np.minimum(np.expm1(pl[:, 0] - m), np.expm1(pl[:, 1])).clip(0)
-        out.loc[rows, "pm25_hi"] = np.maximum(np.expm1(pl[:, 2] + m), np.expm1(pl[:, 1]))
+        logq[rows.to_numpy()] = predict_log(models[name], matrix(cells[rows], features))
+        variant[rows.to_numpy()] = name
         out.loc[rows, "pm25_model"] = float(level)
         done |= rows
+    have = done.to_numpy()
+    out.loc[have, "pm25_alone"] = np.expm1(logq[have, 1])
+    # The model's error at each monitor that day, from the estimate of its cell.
+    src = pd.DataFrame(columns=["date", "cell_id", "lat", "lon", "resid"])
+    if monitors is not None and len(monitors):
+        mids = pd.DataFrame({"cell_id": out["cell_id"], "date": out["date"], "mid": logq[:, 1]}).dropna()
+        mon = monitors.assign(date=pd.to_datetime(monitors["date"])).merge(mids, on=["cell_id", "date"])
+        src = mon.assign(resid=np.log1p(mon["pm25"].to_numpy(float)) - mon["mid"])
+    targets = pd.DataFrame({"date": out["date"], "lat": cells["lat"], "lon": cells["lon"], "cell_id": cells["cell_id"]})
+    for name in set(v for v in variant if v):
+        v = meta["variants"][name]
+        rows = variant == name
+        ms = v.get("monitor_shift")  # a model trained before the shift existed has none
+        combo = (ms["length_km"], ms["shrink"]) if ms else None
+        margins = v.get("margins_log") or [max(0.0, v["conformal_margin_log"])] * (len(DIST_BINS_KM) + 1)
+        t = targets[rows]
+        mid, lo, hi = logq[rows, 1], logq[rows, 0], logq[rows, 2]
+        for excl, cols in ((None, ("pm25_est", "pm25_lo", "pm25_hi")),
+                           ("cell_id", ("pm25_check", "pm25_check_lo", "pm25_check_hi"))):
+            if combo and len(src):
+                sh, near = monitor_shift(t, src, [combo], exclude=excl)
+                shift = sh[combo]
+            else:
+                shift, near = np.zeros(rows.sum()), np.full(rows.sum(), np.nan)
+            est, elo, ehi = _range(mid, lo, hi, shift, near, margins)
+            out.loc[rows, list(cols)] = np.column_stack([est, elo, ehi])
+            if excl is None:
+                out.loc[rows, "pm25_near_km"] = near
     return out

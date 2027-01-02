@@ -329,6 +329,14 @@ def test_model_note_for_days_the_tests_do_not_cover():
     assert publish.model_note(pd.Timestamp("2026-03-20"), info) == ""
 
 
+def test_daily_workflow_runs_the_tests_before_touching_data():
+    text = open(".github/workflows/daily.yml").read()
+    tests, run = text.index("python -m pytest"), text.index("python -m aqindia daily")
+    assert tests < run
+    step = text[text.rindex("- name:", 0, tests):tests]
+    assert "continue-on-error" not in step  # a failing test must stop the job
+
+
 def test_naqi_bands():
     assert [publish.naqi(v) for v in (30.4, 30.6, 60, 91, 250, 251)] == \
         ["Good", "Satisfactory", "Satisfactory", "Poor", "Very poor", "Severe"]

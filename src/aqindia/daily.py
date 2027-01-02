@@ -42,6 +42,14 @@ def today_ist(now: datetime | None = None) -> pd.Timestamp:
     return (pd.Timestamp(now).tz_convert("UTC").tz_localize(None) + pd.Timedelta(hours=5, minutes=30)).normalize()
 
 
+# The live record: the first estimate the site published for each cell-day,
+# kept unchanged, so it can be scored against monitors once their readings
+# arrive. It holds the check estimate (shifted only by monitors in other
+# cells), which is the one that can be scored fairly at a monitored cell.
+LIVE_COLS = ["cell_id", "date", "published", "model_data_to", "model_trained", "pm25_model",
+             "pm25_est", "pm25_check", "pm25_check_lo", "pm25_check_hi"]
+
+
 class Store:
     """Processed tables for one region, kept as small parquet files."""
 
@@ -52,6 +60,7 @@ class Store:
         self.cells = self._read("cell_days", pd.DataFrame(columns=KEYS))
         self.stations = self._read("station_days", join.empty_station_days().assign(site_id=pd.Series(dtype=object)))
         self.audit = self._read("cpcb_audit", pd.DataFrame())
+        self.live = self._read("live_log", pd.DataFrame(columns=LIVE_COLS))
         path = self.dir / "state.json"
         self.state = json.loads(path.read_text()) if path.exists() else {"aod": {}}
 
@@ -75,6 +84,7 @@ class Store:
         self._write("cell_days", self.cells, "date", KEYS)
         self._write("station_days", self.stations, "date", ["date", "station_id"])
         self._write("cpcb_audit", self.audit, "last_update", ["last_update", "station"])
+        self._write("live_log", self.live, "date", KEYS)
         (self.dir / "state.json").write_text(json.dumps(self.state, indent=1, sort_keys=True))
 
     def upsert_cells(self, part: pd.DataFrame, cols: list[str]) -> None:
@@ -103,6 +113,18 @@ class Store:
             b[c] = pd.to_numeric(new[c].where(hit, old), errors="coerce").astype("float64")
         self.cells = b.reset_index()
 
+    def log_live(self, est: pd.DataFrame, meta: dict, published: pd.Timestamp) -> int:
+        """Add cell-days estimated for the first time; never change old rows."""
+        new = est[est["pm25_est"].notna()].assign(
+            published=pd.Timestamp(published), model_data_to=pd.Timestamp(meta["data_to"]),
+            model_trained=str(meta["trained_utc"]), date=lambda d: pd.to_datetime(d["date"]))[LIVE_COLS]
+        if not self.live.empty:
+            seen = pd.MultiIndex.from_frame(self.live[KEYS].assign(date=lambda d: pd.to_datetime(d["date"])))
+            new = new[~pd.MultiIndex.from_frame(new[KEYS]).isin(seen)]
+        if len(new):
+            self.live = pd.concat([self.live, new], ignore_index=True) if len(self.live) else new.reset_index(drop=True)
+        return len(new)
+
     def replace_stations(self, rows: pd.DataFrame, dates: pd.DatetimeIndex) -> None:
         keep = self.stations[~pd.to_datetime(self.stations["date"]).isin(dates)]
         rows = rows.reindex(columns=STATION_COLS)
@@ -114,6 +136,8 @@ class Store:
         self.stations = self.stations[pd.to_datetime(self.stations["date"]) >= first]
         if not self.audit.empty:
             self.audit = self.audit[pd.to_datetime(self.audit["last_update"]) >= first]
+        if not self.live.empty:
+            self.live = self.live[pd.to_datetime(self.live["date"]) >= first]
         self.state["aod"] = {d: v for d, v in self.state.get("aod", {}).items() if pd.Timestamp(d) >= first}
 
 
@@ -289,18 +313,27 @@ def update_pblh(store: Store, last: pd.Timestamp, raw: Path) -> None:
     store.upsert_cells(p, ["blh_mean", "blh_min"])
 
 
-ESTIMATE_COLS = ["pm25_est", "pm25_lo", "pm25_hi", "pm25_model"]
+def monitors(store: Store) -> pd.DataFrame:
+    """Usable station-days, placed at the centre of their cell (as in training)."""
+    if store.stations.empty:
+        return pd.DataFrame(columns=["date", "cell_id", "site_id", "lat", "lon", "pm25"])
+    sd = join.station_cells(join.drop_duplicate_sites(store.stations), store.grid)
+    sd = sd[sd["usable"].astype(bool) & sd["pm25"].notna()]
+    centres = store.grid.cells()[["cell_id", "lat", "lon"]]
+    return (sd[["date", "cell_id", "site_id", "pm25"]].assign(date=lambda d: pd.to_datetime(d["date"]))
+            .merge(centres, on="cell_id"))
 
 
-def update_estimates(store: Store, model_dir: Path) -> bool:
+def update_estimates(store: Store, model_dir: Path, today: pd.Timestamp | None = None) -> bool:
     """PM2.5 estimates for every cell-day the store holds, if a model has been
     trained for the region. All days are redone, since late inputs (weather,
-    boundary layer height) let a day move to a richer model variant. Without
-    a working model, old estimates are removed rather than left to go stale."""
+    boundary layer height, monitor readings) improve them; the first estimate
+    of each cell-day is also kept unchanged in the live record. Without a
+    working model, old estimates are removed rather than left to go stale."""
     from . import model
 
     def clear():
-        store.cells = store.cells.drop(columns=[c for c in ESTIMATE_COLS if c in store.cells])
+        store.cells = store.cells.drop(columns=[c for c in model.ESTIMATE_COLS if c in store.cells])
         store.state.pop("model", None)
 
     try:
@@ -308,12 +341,14 @@ def update_estimates(store: Store, model_dir: Path) -> bool:
         if loaded is None or store.cells.empty:
             clear()
             return False
-        est = model.predict_cells(model.place_time(store.cells, store.grid), loaded)
-        store.upsert_cells(est, ESTIMATE_COLS)
+        est = model.predict_cells(model.place_time(store.cells, store.grid), loaded, monitors(store))
+        store.cells = store.cells.drop(columns=[c for c in model.ESTIMATE_COLS if c in store.cells])
+        store.upsert_cells(est, model.ESTIMATE_COLS)
     except Exception:
         clear()
         raise
     meta = loaded[0]
+    store.log_live(est, meta, today if today is not None else today_ist())
     store.state["model"] = {k: meta.get(k) for k in ("trained_utc", "data_from", "data_to", "rows", "sites", "months")}
     return True
 
@@ -348,7 +383,7 @@ def run(region: str, store_root: Path, raw: Path, skip: set[str] | None = None,
                                      satellites or sorted(config.VIIRS_DB_PRODUCTS))),
         ("weather", lambda: update_weather(store, today, raw)),
         ("pblh", lambda: update_pblh(store, last, raw)),
-        ("model", lambda: update_estimates(store, model_dir or config.MODEL_DIR)),  # after the inputs
+        ("model", lambda: update_estimates(store, model_dir or config.MODEL_DIR, today)),  # after the inputs
     ]
     failures = {}
     for name, step in steps:

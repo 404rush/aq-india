@@ -105,10 +105,10 @@ A scheduled GitHub Actions job runs the pipeline once a day and publishes a stat
 
 The site has four parts:
 
-- **Map:** the 10 km grid for a chosen day and layer (satellite haze, fires, temperature, humidity, wind, boundary layer height, rain), with each monitor shown by its daily PM2.5 band in the National AQI colours. Flagged monitors are drawn as dashed rings and are not used. Hovering (or tapping, on a phone) shows a cell's value. Once a model is committed (see "The model"), the map opens on **Estimated PM2.5** for every cell, in the same colours, and hovering shows the likely range.
+- **Map:** the 10 km grid for a chosen day and layer (satellite haze, fires, temperature, humidity, wind, boundary layer height, rain), with each monitor shown by its daily PM2.5 band in the National AQI colours. Flagged monitors are drawn as dashed rings and are not used. Hovering (or tapping, on a phone) shows a cell's value. Once a model is committed (see "The model"), the map opens on **Estimated PM2.5** for every cell, in the same colours. Hovering shows the likely range, the inputs used and the distance to the nearest monitor that day.
 - **Station check:** every monitor over the last 14 days, with its flags, plus the published AQI check.
 - **Bulletin:** a short daily summary for the previous India day, also kept as Markdown in `bulletins/`.
-- **About:** sources and limits.
+- **About:** sources, limits, the **live record** (below) and the model report.
 
 ### How the daily job works
 
@@ -121,6 +121,8 @@ Each source arrives on its own schedule, so the job keeps a small store of proce
 | Satellite aerosol | For each of the last 10 days, asks each satellite that has no standard product yet; uses the near real time copy until the standard one arrives |
 | Weather | Fills in days once ERA5 publishes them (about 5 days late), up to 40 days back |
 | Boundary layer height | Fills in days once MERRA-2 publishes them (a few weeks late), up to 75 days back |
+
+Before any of this, the job runs the test suite. If a test fails, the job stops there: nothing is fetched or saved, and yesterday's site stays up. A site that is a day old is better than one built by broken code. The job installs the library versions pinned in `.github/constraints.txt`, so a new release upstream cannot change the results or stop the site unannounced; to upgrade, change a version there and run the tests.
 
 If a source fails, including a missing or refused key, the other sources still update. The failure is named in that day's bulletin and on the map page, and the workflow run is marked as failed so that GitHub sends a notice. A source that has not delivered yet is shown as pending, not as zero.
 
@@ -155,7 +157,7 @@ python -m http.server -d site 8000              # then open http://localhost:800
 
 | File | One row per | Contents |
 |---|---|---|
-| `cell_days.parquet` | cell and day | AOD per satellite and combined, weather, boundary layer height, fires per satellite, ground summary |
+| `cell_days.parquet` | cell and day | AOD per satellite and combined, weather, boundary layer height, fires per satellite, ground summary (and, in the daily store, the PM2.5 estimates) |
 | `station_days.parquet` | station and day | Daily PM2.5, hours observed, network gap and feed outage hours, every quality flag (also days with no data) |
 | `training.parquet` | usable site-day | The reading plus the features of its cell, and a `site_id` for holding out whole sites |
 | `cpcb_audit.parquet` | published station-hour | The published PM2.5 index next to the index recomputed from hourly data |
@@ -173,20 +175,35 @@ OpenAQ does not document whether its hourly values for India follow India hours 
 
 - **What it learns from:** checked station-days (flagged days left out) and the features of the cell the station sits in: satellite haze, weather, boundary layer height, fires, place, and time of year (as a circle, so late December and early January are close).
 - **Method:** gradient-boosted trees (LightGBM) fitted to log(1 + PM2.5) at the 10th, 50th and 90th percentiles. The estimate is the middle one, a typical value for the cell-day rather than a mean. The range is widened by conformal calibration on held-out errors so that about 80% of readings fall inside it.
+- **Same-day monitors:** the model's inputs never include that day's monitor readings, so on its own it can miss a swing that is visible at the monitors, such as a smog day that no input explains. The estimate is therefore shifted by the model's own errors at that day's monitors (in log space), weighted by exp(−distance / reach) and shrunk towards no shift where monitors are few or far: shift = Σ w·error / (Σ w + shrink). The reach (10, 25 or 50 km) and the shrink (0.25 or 1) are chosen on held-out days. Monitors further than three reach lengths are not used at all, so a cell with no monitor within that distance gets the model alone, and the hover says so. The range is calibrated separately for cells with a monitor in a touching cell and for cells further away; a cell with its own monitor uses the touching-cell range. The idea comes from the strongest inputs in aqi-forecast (the city's mean that day, and how unusual a day is).
 - **Late inputs:** weather arrives about 5 days late and boundary layer height a few weeks late, so three versions are trained: all inputs, no boundary layer height, and satellite haze with no weather. Each cell-day uses the richest version its inputs allow, and the daily job redoes every day as inputs arrive. Before weather arrives, a cell gets an estimate only where the satellite saw haze, because place and season alone say too little about one day. The map and bulletin say which version was used.
 - **Testing:** three tests, each on readings the model never saw and each set against a baseline of distance-weighted readings from other monitors. The baseline draws on every checked reading, as the live site does:
   - *Next two weeks* (the headline score): trained on data up to a cut-off date and scored on the 14 days after it, at the last three cut-offs. This is what the site does in the first two weeks after training; the report gives the dates this test covers. The baseline gets the other monitors' readings from that same day, so it is hard to beat near monitors; the model's value is mostly where there are none.
   - *Held-out days:* whole 14-day blocks left out at random, with data from before and after them kept in.
   - *Held-out areas:* whole 0.5° areas left out, while other areas' readings on the same days stay in. This matches filling in a past day for a place with no monitor.
-  The report also splits the error by days with and without satellite haze, and for rows with no monitor within 100 km. Where the model does not beat the baseline, it says so. The published range uses the widest calibration of the three.
+  Every test leaves out all monitors in the scored row's own 10 km cell, for the shift and for the baseline, so the scores describe cells without a monitor. On held-out days the shift uses the other test monitors' held-out errors that day, as on a new day live; on held-out areas it uses the fitted errors at monitors in the areas kept in, as for a past day inside the training data. The tests assume every other monitor's reading for the day is in; the site's first estimate for a day often has only some of them, and the live record measures that case. The report gives the model alone, the model with monitors and the baseline side by side, split by distance to the nearest monitor and by days with and without satellite haze.
+- **Is the gap real?** Readings on the same day or week are not independent, so the report resamples whole weeks (1,000 times) and gives a 90% interval for the difference in mean error between the model with monitors and the baseline, and between the model with and without monitors. It says "beats", "does not beat" or "no clear difference" from that interval, not from the point estimate. The published range uses the widest calibration of the three tests.
 - **Drift:** the daily job does not retrain, so the tests cover the first two weeks after training. An estimate for a day more than 45 days past the training data, or in a month the model was not trained on (a month counts with 7 or more days of data), is marked "less reliable" on the map and in the bulletin. Retrain each season.
 - **Needs:** at least 300 site-days from 8 sites, over about 70 days or more (a version is saved only if it could be tested on held-out days). A few months of one region is enough to start; months across a whole winter give a better model.
 
 Training writes to a temporary folder and replaces `models/<region>/` only when it has finished, so a failed retrain keeps the previous model.
 
-To put a model on the live site, commit `models/<region>/` to the main branch (about 3 MB gzipped; each retrain adds that much to the history, so retrain when there is a real gain, such as a new season of data). The daily job then adds `pm25_est`, `pm25_lo`, `pm25_hi` and `pm25_model` (3 all inputs, 2 no boundary layer height, 1 satellite haze with no weather) to the store, the map and the bulletins. If the model is removed, or its files cannot be read, the daily job removes the old estimates, and in the second case it reports the failure on the site and as a warning on the run. Without a model the site shows the inputs only.
+To put a model on the live site, commit `models/<region>/` to the main branch (about 3 MB gzipped; each retrain adds that much to the history, so retrain when there is a real gain, such as a new season of data). The daily job then adds `pm25_est`, `pm25_lo`, `pm25_hi`, `pm25_model` (3 all inputs, 2 no boundary layer height, 1 satellite haze with no weather), `pm25_alone` (without monitors), `pm25_near_km` (nearest monitor that day) and `pm25_check`, `pm25_check_lo`, `pm25_check_hi` (shifted only by monitors in other cells) to the store, the map and the bulletins. A model trained before the monitor shift existed still works, without the shift. If the model is removed, or its files cannot be read, the daily job removes the old estimates, and in the second case it reports the failure on the site and as a warning on the run. Without a model the site shows the inputs only.
 
 Limits: the model only knows the places and seasons it was trained on. Monitors in Delhi NCR are mostly urban, so rural estimates carry more error than the report can show. The ground truth is the official network, so any bias in it, such as missing hours on the worst days, carries into the model.
+
+### The live record
+
+Every test above uses data from before the model was saved, and the test days were looked at while the model was being built. A fairer test is an estimate published before anyone knew the answer. This idea comes from the forecast log in aqi-forecast.
+
+The daily job keeps the first estimate it publishes for each cell-day in `store/<region>/live_log_*.parquet` and never changes it, even when later runs improve the estimate or the model is retrained. Like the rest of the store, it keeps the last 400 days. Once the monitor readings for that day arrive (OpenAQ often delivers them a day or two late), the site scores those first estimates:
+
+- Only days after the end of the model's training data count, and only estimates first published within 3 days of the day. When a model is first committed, the days between its training data and that date are all estimated at once with complete readings; those are not live, so they are left out.
+- At a monitor, the estimate scored is the check estimate: shifted only by monitors in other cells, so it used no reading from that monitor's own cell.
+- The baseline is distance weighting of the final readings at monitors in other cells that day. Many of those readings had not arrived when the estimate was first published, so the comparison favours the baseline.
+- The 90% interval from resampling whole weeks says whether the gap is real.
+
+The result is in the About tab, with the estimates as first published and as they are now. Each day's bulletin adds a line once that day can be scored.
 
 ## How station readings are checked
 
@@ -229,7 +246,7 @@ OpenAQ copies its Indian data from the same CPCB monitors. So the audit is a con
 pytest
 ```
 
-The tests run offline. Each fake response follows the shape of the real one: OpenAQ v3 JSON, data.gov.in records (all values as strings, `NA` for missing), FIRMS CSV, Open-Meteo multi-location JSON, and netCDF files laid out like Deep Blue and MERRA-2 files. One test runs the full `week1` command with only the network replaced.
+The tests run offline, and the daily job runs them before it publishes. Each fake response follows the shape of the real one: OpenAQ v3 JSON, data.gov.in records (all values as strings, `NA` for missing), FIRMS CSV, Open-Meteo multi-location JSON, and netCDF files laid out like Deep Blue and MERRA-2 files. One test runs the full `week1` command with only the network replaced.
 
 ## Site credits
 

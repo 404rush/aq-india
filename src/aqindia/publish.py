@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from . import config
+from . import config, daily, liverecord
 from .checks import FLAG_COLS
 from .grid import Grid
 
@@ -72,7 +72,9 @@ def day_payload(cells: pd.DataFrame, stations: pd.DataFrame, grid: Grid, date: p
         # The likely range and which model variant made each estimate
         # (3 all inputs, 2 no boundary layer height, 1 no weather).
         estimate = {"lo": _clean(day["pm25_lo"], 0), "hi": _clean(day["pm25_hi"], 0),
-                    "variant": _clean(day["pm25_model"], 0), "note": model_note(date, state.get("model") or {})}
+                    "variant": _clean(day["pm25_model"], 0),
+                    "near": _clean(day["pm25_near_km"], 0) if "pm25_near_km" in day else None,
+                    "note": model_note(date, state.get("model") or {})}
     st = stations[_dt(stations["date"]) == date]
     st_rows = []
     for _, r in st.sort_values("station_id").iterrows():
@@ -172,7 +174,7 @@ def one_per_site(stations: list[dict]) -> list[dict]:
 
 
 def bulletin(payload: dict, region: str, failures: dict, audit_rows: pd.DataFrame | None,
-             recent: bool = False) -> str:
+             recent: bool = False, live_day: dict | None = None) -> str:
     """The bulletin for one day. `recent` marks a day whose readings may still
     be arriving (OpenAQ receives CPCB data with a delay); such bulletins are
     written again by later runs."""
@@ -265,6 +267,14 @@ def bulletin(payload: dict, region: str, failures: dict, audit_rows: pd.DataFram
                      "Each cell has a likely range (hover on the map); the model report gives its held-out errors.")
         if est.get("note"):
             lines.append(f"Less reliable than usual: {est['note']}.")
+        lines.append("Near monitors, the estimate is shifted towards that day's readings; with no monitor "
+                     "within reach it is the model alone.")
+        if live_day:
+            base = (f"; distance weighting of the monitors in other cells, with their final readings, was off by "
+                    f"{live_day['mae_baseline']}" if live_day.get("mae_baseline") is not None else "")
+            lines.append(f"Live check: at {live_day['n']} monitors, the estimate first published on "
+                         f"{live_day['published']} (without any reading from the monitor's own cell) was off by "
+                         f"{live_day['mae_first']} µg/m³ on average{base}.")
     else:
         lines.append("No model estimate for this day: the model has not been trained yet, or its inputs are "
                      "missing (before weather arrives, an estimate needs satellite haze, which cloud can block).")
@@ -294,11 +304,14 @@ def publish(store, region: str, site_dir: Path, bulletin_dir: Path | None = None
 
     # Ground readings keep arriving for days, and the daily job fetches the
     # last `window_days` again each run, so their bulletins are rewritten too.
+    live = liverecord.score(store.live, cells, daily.monitors(store)) if "pm25_check" in cells else None
+    per_day = live.pop("per_day") if live else {}
     bulletin_dir = Path(bulletin_dir) if bulletin_dir else None
     written = []
     for d in [d for d in dates if (last - d).days < window_days]:
         failures = store.state.get("failures", {}) if d == last else {}
-        text = bulletin(payloads[d], region, failures, store.audit, recent=(last - d).days < 3)
+        text = bulletin(payloads[d], region, failures, store.audit, recent=(last - d).days < 3,
+                        live_day=per_day.get(f"{d:%Y-%m-%d}"))
         if bulletin_dir:
             bulletin_dir.mkdir(parents=True, exist_ok=True)
             (bulletin_dir / f"{d:%Y-%m-%d}.md").write_text(text)
@@ -325,6 +338,7 @@ def publish(store, region: str, site_dir: Path, bulletin_dir: Path | None = None
                    if c != "pm25_est" or has_model},
         "model": ({**store.state.get("model", {}), "report": (data / "model-report.md").exists()}
                   if has_model else None),
+        "live": live,
         "naqi": [[None if math.isinf(lim) else lim, name] for lim, name in NAQI],
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "failures": store.state.get("failures", {}),

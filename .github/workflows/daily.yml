@@ -61,7 +61,13 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
 
-      - run: pip install -e .
+      - run: pip install -e ".[dev]" -c .github/constraints.txt
+
+      # An old correct site is better than a new wrong one: if the code fails
+      # its own tests, the job stops here, nothing is saved, and yesterday's
+      # site stays up.
+      - name: Run the tests
+        run: python -m pytest -q
 
       - name: Update data and build the site
         id: run

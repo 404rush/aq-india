@@ -17,7 +17,7 @@ def quick(monkeypatch):
     monkeypatch.setattr(model, "N_ROUNDS", 80)
 
 
-def synthetic(n_sites=20, n_days=90, seed=0, lat0=28.2, lon0=76.7):
+def synthetic(n_sites=20, n_days=90, seed=0, lat0=28.2, lon0=76.7, shocks=0.0):
     """PM2.5 driven by boundary layer height, fires and season, seen through
     noisy satellite haze that is missing 40 % of the time."""
     rng = np.random.default_rng(seed)
@@ -26,10 +26,12 @@ def synthetic(n_sites=20, n_days=90, seed=0, lat0=28.2, lon0=76.7):
     rows = []
     for d in pd.date_range("2025-11-01", periods=n_days):
         season = 1 + 0.8 * np.cos((d.dayofyear - 350) / 365 * 2 * np.pi)
+        shock = rng.normal(0, shocks) if shocks else 0.0  # region-wide, seen by no input
         for s in sites.itertuples():
             blh = max(100.0, 800 - 220 * season + rng.normal(0, 100))
             fires = rng.poisson(3 * season)
-            pm = float(np.exp(np.log(60 * season) + 0.5 * np.log(1000 / blh) + 0.03 * fires + rng.normal(0, 0.2)))
+            pm = float(np.exp(np.log(60 * season) + 0.5 * np.log(1000 / blh) + 0.03 * fires + shock
+                              + rng.normal(0, 0.2)))
             aod = pm / 150 * rng.lognormal(0, 0.2) if rng.random() < 0.6 else np.nan
             rows.append(dict(site_id=s.site_id, station_id=s.site_id, date=d, lat=s.lat, lon=s.lon, pm25=pm,
                              aod=aod, aod_n=2, aod_sats=1, fires_cell=0, fires_50km=fires, frp_50km=5.0 * fires,
@@ -236,3 +238,135 @@ def test_without_a_model_the_site_has_no_estimate_layer(env):  # noqa: F811
     assert "pm25_est" not in index["layers"] and index["model"] is None
     text = (tmp / "site" / "data" / "delhi_ncr" / "bulletins" / "2026-12-26.md").read_text()
     assert "has not been trained yet" in text
+
+
+def test_monitor_shift_uses_near_monitors_and_never_the_excluded_one():
+    t = pd.DataFrame({"date": pd.to_datetime(["2026-01-01"] * 3), "lat": [28.0, 28.0, 31.0],
+                      "lon": [77.0, 77.05, 77.0], "cell_id": [1, 2, 3]})
+    src = pd.DataFrame({"date": pd.to_datetime(["2026-01-01"]), "lat": [28.0], "lon": [77.0],
+                        "cell_id": [1], "resid": [0.5]})
+    sh, near = model.monitor_shift(t, src, [(25.0, 0.25)])
+    shift = sh[(25.0, 0.25)]
+    assert shift[0] == pytest.approx(0.5 / 1.25) and 0 < shift[1] < shift[0] and shift[2] == 0
+    assert near[0] == 0 and near[1] == pytest.approx(4.9, abs=0.2) and np.isnan(near[2])  # 333 km: beyond reach
+    sh, near = model.monitor_shift(t, src, [(25.0, 0.25)], exclude="cell_id")
+    assert sh[(25.0, 0.25)][0] == 0 and np.isnan(near[0])  # its own cell's monitor is left out
+
+
+def test_week_bootstrap_says_when_a_gap_is_clear():
+    dates = pd.Series(pd.date_range("2026-01-01", periods=70).repeat(5))
+    rng = np.random.default_rng(3)
+    small, big = rng.normal(0, 5, len(dates)), rng.normal(0, 20, len(dates))
+    clear = model.week_bootstrap(dates, small, big)
+    assert clear["ci90"][1] < 0 and "beats" in model.verdict(clear, "the model", "the baseline")
+    same = model.week_bootstrap(dates, small, rng.normal(0, 5, len(dates)))
+    assert same["ci90"][0] < 0 < same["ci90"][1] and "No clear difference" in model.verdict(same, "a", "b")
+    assert model.week_bootstrap(dates[:10], small[:10], big[:10]) is None
+
+
+def test_same_day_monitors_fix_what_no_input_can_see(tmp_path):
+    """Region-wide day-to-day swings that no input explains: the monitors on
+    that day reveal them, so the shifted estimate beats the model alone on
+    held-out days, and the range still holds about 80 %."""
+    df = model.add_blocks(model.add_season(synthetic(n_sites=20, n_days=100, shocks=0.35)))
+    out = model.cross_validate(df, model.VARIANTS["full"][1], "days")
+    assert out["model"]["mae"] < 0.8 * out["model_alone"]["mae"]
+    assert out["vs_model_alone"]["ci90"][1] < 0
+    assert abs(out["model"]["coverage"] - model.COVERAGE) < 0.03  # margins from unwidened bands
+    near, far = out["by_distance"][0], out["by_distance"][2]
+    assert near.get("n", 0) == 0 or far.get("n", 0) == 0 or near["mean_width"] <= far["mean_width"] * 1.5
+
+
+def test_predict_shifts_towards_the_days_monitors_but_check_ignores_its_own(tmp_path):
+    model.train(synthetic(), tmp_path, "delhi_ncr")
+    loaded = model.load(tmp_path, "delhi_ncr")
+    cells = model.add_season(synthetic(n_sites=3, n_days=1, seed=9).drop(columns=["pm25"]))
+    cells = cells.assign(cell_id=[10, 11, 12], lat=[28.3, 28.35, 31.5], lon=[77.0, 77.0, 77.0], aod=0.5)
+    alone = model.predict_cells(cells, loaded)
+    assert np.allclose(alone["pm25_est"], alone["pm25_alone"])
+    mon = pd.DataFrame({"date": cells["date"].iloc[:1], "cell_id": [10], "lat": [28.3], "lon": [77.0],
+                        "site_id": ["m"], "pm25": [alone["pm25_alone"].iloc[0] * 3]})
+    out = model.predict_cells(cells, loaded, mon)
+    assert out["pm25_est"].iloc[0] > 1.5 * out["pm25_alone"].iloc[0]   # pulled up by its own monitor
+    assert out["pm25_est"].iloc[1] > out["pm25_alone"].iloc[1]         # and its neighbour, 5.5 km away
+    assert out["pm25_est"].iloc[2] == pytest.approx(out["pm25_alone"].iloc[2], rel=1e-3)  # 350 km: untouched
+    assert out["pm25_check"].iloc[0] == pytest.approx(out["pm25_alone"].iloc[0])  # own monitor left out
+    assert out["pm25_near_km"].iloc[0] == 0 and np.isnan(out["pm25_near_km"].iloc[2])
+    assert (out["pm25_lo"] <= out["pm25_est"]).all() and (out["pm25_est"] <= out["pm25_hi"]).all()
+
+
+def test_a_model_trained_before_the_monitor_shift_still_works(tmp_path):
+    model.train(synthetic(), tmp_path, "delhi_ncr")
+    meta_path = tmp_path / "delhi_ncr" / "meta.json"
+    meta = json.loads(meta_path.read_text())
+    for v in meta["variants"].values():
+        v.pop("monitor_shift"), v.pop("margins_log")
+    meta_path.write_text(json.dumps(meta))
+    cells = model.add_season(synthetic(n_sites=2, n_days=1).drop(columns=["pm25"])).assign(cell_id=[1, 2])
+    mon = pd.DataFrame({"date": cells["date"].iloc[:1], "cell_id": [1], "lat": cells["lat"].iloc[:1],
+                        "lon": cells["lon"].iloc[:1], "site_id": ["m"], "pm25": [500.0]})
+    out = model.predict_cells(cells, model.load(tmp_path, "delhi_ncr"), mon)
+    assert np.allclose(out["pm25_est"], out["pm25_alone"])
+
+
+def test_live_record_keeps_the_first_estimate_and_scores_it(env, tmp_path):  # noqa: F811
+    tmp, fake, archive = env
+    models = tmp / "models"
+    model.train(synthetic(lat0=28.0, lon0=76.8), models, "delhi_ncr")
+    store = daily.run("delhi_ncr", tmp / "store", tmp / "raw", cpcb_archive=archive, now=NOW,
+                      satellites=["noaa20"], model_dir=models)
+    first = store.live.set_index(["cell_id", "date"])["pm25_check"].copy()
+    assert len(first) == store.cells["pm25_est"].notna().sum()
+    # A later run with a retrained model: the record keeps the first estimates.
+    model.train(synthetic(lat0=28.0, lon0=76.8, seed=4), models, "delhi_ncr")
+    store = daily.run("delhi_ncr", tmp / "store", tmp / "raw", cpcb_archive=archive, now=NOW,
+                      satellites=["noaa20"], model_dir=models)
+    again = store.live.set_index(["cell_id", "date"])["pm25_check"]
+    assert again.loc[first.index].equals(first)
+    site = tmp / "site"
+    publish.publish(store, "delhi_ncr", site, model_dir=models)
+    index = json.loads((site / "data" / "delhi_ncr" / "index.json").read_text())
+    live = index["live"]
+    assert live["rows"] > 0 and live["first_published"]["n"] == live["rows"] and "per_day" not in live
+    texts = [f.read_text() for f in (site / "data" / "delhi_ncr" / "bulletins").glob("*.md")]
+    assert any("Live check: at" in t for t in texts)
+
+
+def test_tests_leave_out_every_monitor_in_the_scored_cell():
+    """A second site in the same cell shares the cell's features and sits at
+    0 km; if the test let it in, the score would describe monitored cells."""
+    df = synthetic(n_sites=12, n_days=80, shocks=0.3)
+    twin = df.assign(site_id=lambda d: d["site_id"] + "-twin", station_id=lambda d: d["station_id"] + "-twin",
+                     pm25=lambda d: d["pm25"] * 1.02)
+    both = model.add_blocks(model.add_season(pd.concat([df, twin], ignore_index=True)))
+    raw = model.cross_validate_raw(both, model.VARIANTS["full"][1], "days")
+    assert np.nanmin(raw["near"]) > 1.0  # no source at 0 km: the twin was left out
+    tr = both.iloc[:2].assign(date=pd.Timestamp("2026-01-01"))
+    assert np.isnan(model.idw(tr, tr.iloc[:1], exclude="cell_key")[0])
+
+
+def test_live_record_leaves_out_estimates_published_late():
+    from aqindia import liverecord
+
+    day = pd.Timestamp("2026-12-20")
+    live = pd.DataFrame({"cell_id": [1, 2], "date": [day, day - pd.Timedelta(days=30)],
+                         "published": [day + pd.Timedelta(days=1)] * 2, "model_data_to": [pd.Timestamp("2026-10-31")] * 2,
+                         "model_trained": ["x"] * 2, "pm25_model": [3.0, 3.0], "pm25_est": [100.0, 100.0],
+                         "pm25_check": [100.0, 100.0], "pm25_check_lo": [60.0, 60.0], "pm25_check_hi": [150.0, 150.0]})
+    cells = live[["cell_id", "date", "pm25_check", "pm25_check_lo", "pm25_check_hi"]]
+    mons = pd.DataFrame({"date": [day, day - pd.Timedelta(days=30)], "cell_id": [1, 2], "site_id": ["a", "b"],
+                         "lat": [28.0, 28.1], "lon": [77.0, 77.1], "pm25": [120.0, 80.0]})
+    out = liverecord.score(live, cells, mons)
+    assert out["rows"] == 1 and out["left_out_late"] == 1 and out["first_published"]["mae"] == 20.0
+
+
+def test_a_bulletin_never_says_both_that_there_is_and_is_not_an_estimate(env):  # noqa: F811
+    tmp, fake, archive = env
+    models = tmp / "models"
+    model.train(synthetic(lat0=28.0, lon0=76.8), models, "delhi_ncr")
+    store = daily.run("delhi_ncr", tmp / "store", tmp / "raw", cpcb_archive=archive, now=NOW,
+                      satellites=["noaa20"], model_dir=models)
+    publish.publish(store, "delhi_ncr", tmp / "site", model_dir=models)
+    for f in (tmp / "site" / "data" / "delhi_ncr" / "bulletins").glob("*.md"):
+        t = f.read_text()
+        assert not ("The model estimates PM2.5" in t and "No model estimate for this day" in t), f.name

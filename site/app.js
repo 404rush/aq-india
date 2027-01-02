@@ -86,6 +86,10 @@ function setupMap() {
 }
 
 const IS_PM = (layer) => layer === "pm25_est"; // coloured by the national bands, like the stations
+const nearWords = (km) => km === null || km === undefined
+  ? "No monitor reading within reach that day: model alone"
+  : km < 1 ? "Shifted towards that day's monitors; one is in this cell"
+  : `Shifted towards that day's monitors; nearest ${esc(km)} km`;
 const VARIANT_WORDS = { 3: "all inputs", 2: "no boundary layer height yet", 1: "satellite haze, no weather yet" };
 
 function drawCells(day) {
@@ -151,6 +155,7 @@ function onHover(e) {
     const range = lo === null || lo === undefined || hi === null || hi === undefined ? "" : `; likely ${esc(lo)} to ${esc(hi)} µg/m³`;
     extra = `<br>${esc(band)}${range}` +
       `<br><span class="muted">Model inputs: ${esc(VARIANT_WORDS[est.variant[i]] || "unknown")}</span>` +
+      `<br><span class="muted">${nearWords(est.near ? est.near[i] : null)}</span>` +
       (est.note ? `<br><span class="warn">Less reliable: ${esc(est.note)}</span>` : "");
   }
   box.innerHTML = `${esc(meta.label)}: <b>${esc(fmt(v, meta.unit))}</b>${extra}<br><span class="muted">${e.latlng.lat.toFixed(2)}° N, ${e.latlng.lng.toFixed(2)}° E</span>`;
@@ -184,7 +189,7 @@ function drawLegend() {
   if (IS_PM(state.layer)) {
     const m = state.index.model || {};
     const report = m.report ? ` <a href="#" id="to-model-report">How accurate is it?</a>` : "";
-    $("legend").innerHTML = `<div class="muted">Model estimate of the day's PM2.5 (its middle value), national bands</div>${bands}
+    $("legend").innerHTML = `<div class="muted">Model estimate of the day's PM2.5 (its middle value), shifted towards monitors near a cell; national bands</div>${bands}
       <div class="key-row"><span class="swatch-nodata"></span>Unshaded: inputs missing</div>
       <p class="muted small">Trained on ${esc(m.rows ?? "?")} checked station-days from ${esc(m.sites ?? "?")} sites
       (${esc(m.data_from ?? "?")} to ${esc(m.data_to ?? "?")}). An estimate, not a measurement.${report}</p>`;
@@ -345,7 +350,26 @@ async function loadRegion(region, want) {
   renderCheck();
   await renderBulletin(state.date);
   await renderModelReport();
+  renderLive();
   await render();
+}
+
+function renderLive() {
+  const box = $("live-record");
+  const L = state.index.live;
+  if (!L) { box.innerHTML = ""; return; }
+  const row = (label, m) => m && m.n ? `<tr><td>${esc(label)}</td><td class="num">${esc(m.n)}</td><td class="num">${esc(m.mae)}</td><td class="num">${esc(m.bias)}</td><td class="num">${m.coverage === undefined ? "" : esc(Math.round(100 * m.coverage)) + "%"}</td></tr>` : "";
+  const v = L.vs_baseline;
+  const verdict = !v ? "Too few weeks yet to compare with the baseline." :
+    v.ci90[1] < 0 ? `The first published estimates beat the baseline (90% interval of the difference in mean error, by whole weeks: ${esc(v.ci90[0])} to ${esc(v.ci90[1])} µg/m³).` :
+    v.ci90[0] > 0 ? `The first published estimates do not beat the baseline (90% interval: ${esc(v.ci90[0])} to ${esc(v.ci90[1])} µg/m³).` :
+    `No clear difference from the baseline yet (90% interval: ${esc(v.ci90[0])} to ${esc(v.ci90[1])} µg/m³).`;
+  box.innerHTML = `<h2>Live record</h2>
+    <p>Each estimate the site publishes is kept unchanged, then scored when the monitor readings for that day arrive. Only days after the model's training data count, only estimates first published within ${esc(L.max_delay_days)} days of the day, and at a monitor the estimate scored used no reading from that monitor's own cell. ${esc(L.rows)} monitor-days, ${esc(L.from)} to ${esc(L.to)}; estimates were first published a median ${esc(L.delay_days)} days after the day.</p>
+    <div class="table-wrap"><table><thead><tr><th>Estimate</th><th class="num">Rows</th><th class="num">Mean error</th><th class="num">Bias</th><th class="num">In range</th></tr></thead><tbody>
+    ${row("As first published", L.first_published)}${row("As now, with later inputs", L.latest)}
+    ${row("First published, rows the baseline can do", L.first_where_baseline_exists)}${row("Baseline: final readings at monitors in other cells", L.baseline_idw)}
+    </tbody></table></div><p>${verdict}</p>`;
 }
 
 async function renderModelReport() {

@@ -4,6 +4,8 @@ Daily PM2.5 estimates on a 10 km grid for India, including the many places that 
 
 `week1` fetches every source for one region and period and joins them onto one cell-by-day table. `train` fits the PM2.5 model on those tables and reports its errors on days and areas it never saw. A daily job keeps the tables up to date, applies the model, and publishes the results as a public website on GitHub Pages.
 
+Changes between versions are listed in [CHANGELOG.md](CHANGELOG.md).
+
 ## Sources
 
 | Source | What | Access |

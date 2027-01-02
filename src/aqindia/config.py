@@ -87,8 +87,9 @@ MIN_GAP_HOURS = 3
 NETWORK_GAP_SHARE = 0.5  # half the stations nearby silent in the same hour
 MIN_NETWORK_STATIONS = 3
 # When most of the whole region is silent in the same hour, the data feed was
-# down (CPCB or OpenAQ); readings over the instrument limit only silence the
-# worst-hit stations, never most of a region at once.
+# usually down (CPCB or OpenAQ). The exception is a silence right after very
+# high readings, which can be a region-wide cut-off in a smog peak; that one
+# stays visible (checks.feed_outage).
 OUTAGE_SHARE = 0.8  # share of live stations silent in an hour for a feed outage
 MIN_OUTAGE_STATIONS = 5
 OUTAGE_LIVE_HOURS = 72  # a station counts as live if it reported within this many hours

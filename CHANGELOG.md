@@ -2,6 +2,15 @@
 
 All notable changes to this project are listed here, newest first. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow the commit titles (`v0.3.0` and so on). Entries up to 0.3.0 were written after the fact from the commits.
 
+## [0.4.0] - 2027-01-02
+
+### Added
+- **First trained model for Delhi NCR** (`models/delhi_ncr/`). The site now shows estimated PM2.5 for every cell, with a likely range, and the live record starts scoring first-published estimates from the next daily run.
+  - Trained on [ROWS] checked station-days from [SITES] sites, [DATA_FROM] to [DATA_TO].
+  - Variants saved: [full, no_blh, no_weather].
+  - Next two weeks test (model with same-day monitors): mean error [MAE] µg/m³, [COVERAGE]% of readings inside the range. Baseline: [BASELINE_MAE] µg/m³. [Verdict line from report.md, e.g. "No clear difference", "Beats the baseline" or "Does not beat the baseline"].
+  - Full scores are in `models/delhi_ncr/report.md` and in the site's About tab.
+
 ## [0.3.2] - 2027-01-02
 
 ### Added

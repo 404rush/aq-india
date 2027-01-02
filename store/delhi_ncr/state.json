@@ -1,0 +1,62 @@
+{
+ "aod": {
+  "2026-12-22": {
+   "noaa20": "standard",
+   "noaa21": "standard",
+   "snpp": "none"
+  },
+  "2026-12-23": {
+   "noaa20": "standard",
+   "noaa21": "standard",
+   "snpp": "none"
+  },
+  "2026-12-24": {
+   "noaa20": "standard",
+   "noaa21": "standard",
+   "snpp": "none"
+  },
+  "2026-12-25": {
+   "noaa20": "standard",
+   "noaa21": "standard",
+   "snpp": "none"
+  },
+  "2026-12-26": {
+   "noaa20": "standard",
+   "noaa21": "standard",
+   "snpp": "none"
+  },
+  "2026-12-27": {
+   "noaa20": "standard",
+   "noaa21": "standard",
+   "snpp": "none"
+  },
+  "2026-12-28": {
+   "noaa20": "standard",
+   "noaa21": "standard",
+   "snpp": "none"
+  },
+  "2026-12-29": {
+   "noaa20": "standard",
+   "noaa21": "standard",
+   "snpp": "none"
+  },
+  "2026-12-30": {
+   "noaa20": "standard",
+   "noaa21": "standard",
+   "snpp": "none"
+  },
+  "2026-12-31": {
+   "noaa20": "nrt",
+   "noaa21": "nrt",
+   "snpp": "none"
+  },
+  "2027-01-01": {
+   "noaa20": "nrt",
+   "noaa21": "nrt",
+   "snpp": "none"
+  }
+ },
+ "failures": {},
+ "last_day": "2027-01-01",
+ "last_run_utc": "2027-01-02T10:30:00Z"
+}
